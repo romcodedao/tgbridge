@@ -36,6 +36,8 @@
 | `/whoami` | Your Telegram user ID |
 | `/help` | This list |
 
+The same commands appear in Telegram's **/** menu; tgbridge registers them at startup (Orca commands only when `orca_enabled` is on).
+
 Any other `/command` is sent to Claude as a message. Skill commands work. Menu-style commands that need Claude's interactive screen (`/config`) don't.
 
 ## Model and effort
