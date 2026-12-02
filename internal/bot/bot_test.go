@@ -1037,3 +1037,31 @@ func TestMenuWithOrca(t *testing.T) {
 		t.Fatalf("orca commands missing: %v", got)
 	}
 }
+
+func TestCommandListDispatches(t *testing.T) {
+	h := newHarness(t, nil)
+	m := &telegram.Message{MessageID: 1, From: &telegram.User{ID: owner}, Chat: telegram.Chat{ID: owner, Type: "private"}}
+	for _, c := range commandList {
+		for _, n := range append([]string{c.Name}, c.Aliases...) {
+			if !h.b.command(bg, m, "/"+n, "") {
+				t.Errorf("/%s is listed but not handled", n)
+			}
+		}
+	}
+}
+
+func TestCommandListFitsTelegram(t *testing.T) {
+	if len(commandList) > 100 {
+		t.Fatalf("%d commands, Telegram allows 100", len(commandList))
+	}
+	for _, c := range commandList {
+		for _, n := range append([]string{c.Name}, c.Aliases...) {
+			if len(n) < 1 || len(n) > 32 || strings.Trim(n, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+				t.Errorf("bad command name %q", n)
+			}
+		}
+		if d := len([]rune(c.Desc)); d < 1 || d > 256 {
+			t.Errorf("/%s description has %d chars", c.Name, d)
+		}
+	}
+}

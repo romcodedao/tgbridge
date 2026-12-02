@@ -93,9 +93,11 @@ func (b *Bot) chat() int64 { return b.cfg.OwnerID }
 
 // Run drives draft refreshes and expires approvals left from a previous run.
 func (b *Bot) Run(ctx context.Context) {
-	if err := b.tg.SetMyCommands(ctx, b.menuCommands()); err != nil {
+	mctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a slow Telegram must not hold up approvals and drafts
+	if err := b.tg.SetMyCommands(mctx, b.menuCommands()); err != nil {
 		log.Printf("warning: setMyCommands: %v", err)
 	}
+	cancel()
 	b.expireOldApprovals(ctx)
 	b.cleanupUploads()
 	t := time.NewTicker(b.cfg.DraftInterval)
