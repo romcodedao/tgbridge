@@ -21,9 +21,10 @@ var bg = context.Background()
 
 func TestDropsNonOwner(t *testing.T) {
 	h := newHarness(t, nil)
+	eventually(t, func() bool { return len(h.tg.find("setMyCommands")) > 0 })
 	h.b.HandleUpdate(bg, msg(0, 2, "hello"))
 	time.Sleep(50 * time.Millisecond)
-	if m := h.tg.methods(); len(m) != 0 {
+	if m := h.tg.methods(); len(m) != 1 { // only the startup menu
 		t.Fatalf("calls=%v", m)
 	}
 }
@@ -971,5 +972,96 @@ func TestNativeStopCancelsMessageWaitingForSlot(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if h.tg.textContains("echo:two") || h.tg.textContains("stopped") {
 		t.Fatal("cancelled message ran, or the next reply was marked stopped")
+	}
+}
+
+const oldHelpBase = `<b>tgbridge</b> — Claude Code from Telegram
+Send any message in General to start a new session (one topic each). Messages in a topic continue it.
+
+/new [path] &lt;task&gt; — new session (optionally in a folder)
+/sessions — list sessions
+/stop — interrupt the running turn
+/reset or /clear — fresh conversation in this topic
+/mode ask|auto|full — how much Claude may do without asking (this topic)
+/model opus|sonnet|haiku — model for this topic (in General: the default for all topics)
+/effort low|medium|high — thinking effort for this topic (in General: the default for all topics)
+/compact — shrink this conversation's context
+/close or /exit — end this session
+/whoami — your Telegram user ID`
+
+const oldHelpOrca = `
+
+<b>Orca</b> (orca_enabled)
+/sessions also lists Orca agents, with 📲 Hand off buttons
+/status &lt;orca-session&gt; — last messages of an Orca agent
+/handoff off — stop forwarding a handed-off Orca session`
+
+func TestHelpTextUnchanged(t *testing.T) {
+	if got := newHarness(t, nil).b.helpText(); got != oldHelpBase {
+		t.Fatalf("help changed:\n%s", got)
+	}
+	h := newHarness(t, func(c *config.Config) { c.OrcaCLI, c.OrcaEnabled = "/o/orca", true })
+	if got := h.b.helpText(); got != oldHelpBase+oldHelpOrca {
+		t.Fatalf("orca help changed:\n%s", got)
+	}
+}
+
+func menuNames(t *testing.T, h *harness) map[string]string {
+	t.Helper()
+	eventually(t, func() bool { return len(h.tg.find("setMyCommands")) > 0 })
+	out := map[string]string{}
+	for _, c := range h.tg.find("setMyCommands")[0].Body["commands"].([]any) {
+		m := c.(map[string]any)
+		out[m["command"].(string)] = m["description"].(string)
+	}
+	return out
+}
+
+func TestMenuRegisteredAtStart(t *testing.T) {
+	got := menuNames(t, newHarness(t, nil))
+	for _, n := range []string{"new", "sessions", "stop", "reset", "mode", "model", "effort", "compact", "close", "whoami", "help"} {
+		if got[n] == "" {
+			t.Errorf("menu missing %q", n)
+		}
+	}
+	for _, n := range []string{"status", "handoff", "clear", "exit", "start"} {
+		if _, ok := got[n]; ok {
+			t.Errorf("menu has %q", n)
+		}
+	}
+}
+
+func TestMenuWithOrca(t *testing.T) {
+	got := menuNames(t, newHarness(t, func(c *config.Config) { c.OrcaCLI, c.OrcaEnabled = "/o/orca", true }))
+	if got["status"] == "" || got["handoff"] == "" {
+		t.Fatalf("orca commands missing: %v", got)
+	}
+}
+
+func TestCommandListDispatches(t *testing.T) {
+	h := newHarness(t, nil)
+	m := &telegram.Message{MessageID: 1, From: &telegram.User{ID: owner}, Chat: telegram.Chat{ID: owner, Type: "private"}}
+	for _, c := range commandList {
+		for _, n := range append([]string{c.Name}, c.Aliases...) {
+			if !h.b.command(bg, m, "/"+n, "") {
+				t.Errorf("/%s is listed but not handled", n)
+			}
+		}
+	}
+}
+
+func TestCommandListFitsTelegram(t *testing.T) {
+	if len(commandList) > 100 {
+		t.Fatalf("%d commands, Telegram allows 100", len(commandList))
+	}
+	for _, c := range commandList {
+		for _, n := range append([]string{c.Name}, c.Aliases...) {
+			if len(n) < 1 || len(n) > 32 || strings.Trim(n, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+				t.Errorf("bad command name %q", n)
+			}
+		}
+		if d := len([]rune(c.Desc)); d < 1 || d > 256 {
+			t.Errorf("/%s description has %d chars", c.Name, d)
+		}
 	}
 }

@@ -43,6 +43,11 @@ type Message struct {
 	VideoNote *struct{} `json:"video_note,omitempty"`
 }
 
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
 type PhotoSize struct {
 	FileID   string `json:"file_id"`
 	FileSize int64  `json:"file_size"`

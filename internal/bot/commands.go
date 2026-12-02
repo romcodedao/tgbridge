@@ -14,35 +14,74 @@ import (
 	"github.com/romcodedao/tgbridge/internal/telegram"
 )
 
-const helpBase = `<b>tgbridge</b> — Claude Code from Telegram
-Send any message in General to start a new session (one topic each). Messages in a topic continue it.
+// botCommand is one slash command: /help renders it and Telegram's menu lists its Name.
+type botCommand struct {
+	Name    string
+	Aliases []string
+	Args    string // raw, unescaped
+	Desc    string
+	Orca    bool
+}
 
-/new [path] &lt;task&gt; — new session (optionally in a folder)
-/sessions — list sessions
-/stop — interrupt the running turn
-/reset or /clear — fresh conversation in this topic
-/mode ask|auto|full — how much Claude may do without asking (this topic)
-/model opus|sonnet|haiku — model for this topic (in General: the default for all topics)
-/effort low|medium|high — thinking effort for this topic (in General: the default for all topics)
-/compact — shrink this conversation's context
-/close or /exit — end this session
-/whoami — your Telegram user ID`
+var commandList = []botCommand{
+	{Name: "new", Args: "[path] <task>", Desc: "new session (optionally in a folder)"},
+	{Name: "sessions", Desc: "list sessions"},
+	{Name: "status", Args: "<orca-session>", Desc: "last messages of an Orca agent", Orca: true},
+	{Name: "stop", Desc: "interrupt the running turn"},
+	{Name: "reset", Aliases: []string{"clear"}, Desc: "fresh conversation in this topic"},
+	{Name: "mode", Args: "ask|auto|full", Desc: "how much Claude may do without asking (this topic)"},
+	{Name: "model", Args: "opus|sonnet|haiku", Desc: "model for this topic (in General: the default for all topics)"},
+	{Name: "effort", Args: "low|medium|high", Desc: "thinking effort for this topic (in General: the default for all topics)"},
+	{Name: "compact", Desc: "shrink this conversation's context"},
+	{Name: "close", Aliases: []string{"exit"}, Desc: "end this session"},
+	{Name: "handoff", Args: "off", Desc: "stop forwarding a handed-off Orca session", Orca: true},
+	{Name: "whoami", Desc: "your Telegram user ID"},
+	{Name: "help", Desc: "list the commands"},
+}
 
-const helpOrca = `
-
-<b>Orca</b> (orca_enabled)
-/sessions also lists Orca agents, with 📲 Hand off buttons
-/status &lt;orca-session&gt; — last messages of an Orca agent
-/handoff off — stop forwarding a handed-off Orca session`
-
-const orcaOff = "The Orca integration is off (orca_enabled in config.yaml)."
+func (c botCommand) line() string {
+	s := "/" + c.Name
+	for _, a := range c.Aliases {
+		s += " or /" + a
+	}
+	if c.Args != "" {
+		s += " " + esc(c.Args)
+	}
+	return s + " — " + c.Desc
+}
 
 func (b *Bot) helpText() string {
-	if b.cfg.OrcaEnabled {
-		return helpBase + helpOrca
+	var base, orca []string
+	for _, c := range commandList {
+		switch {
+		case c.Name == "help": // the menu entry only; /help does not list itself
+		case c.Orca:
+			orca = append(orca, c.line())
+		default:
+			base = append(base, c.line())
+		}
 	}
-	return helpBase
+	s := `<b>tgbridge</b> — Claude Code from Telegram
+Send any message in General to start a new session (one topic each). Messages in a topic continue it.
+
+` + strings.Join(base, "\n")
+	if b.cfg.OrcaEnabled {
+		s += "\n\n<b>Orca</b> (orca_enabled)\n/sessions also lists Orca agents, with 📲 Hand off buttons\n" + strings.Join(orca, "\n")
+	}
+	return s
 }
+
+func (b *Bot) menuCommands() []telegram.BotCommand {
+	var out []telegram.BotCommand
+	for _, c := range commandList {
+		if !c.Orca || b.cfg.OrcaEnabled {
+			out = append(out, telegram.BotCommand{Command: c.Name, Description: c.Desc})
+		}
+	}
+	return out
+}
+
+const orcaOff = "The Orca integration is off (orca_enabled in config.yaml)."
 
 // command handles a slash command; false means "not ours, send it to Claude".
 func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string) bool {

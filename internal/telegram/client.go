@@ -194,6 +194,10 @@ func (c *Client) AnswerCallbackQuery(ctx context.Context, id, text string) error
 	return c.Call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text}, nil)
 }
 
+func (c *Client) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
+	return c.Call(ctx, "setMyCommands", map[string]any{"commands": cmds}, nil)
+}
+
 func (c *Client) SetMessageReaction(ctx context.Context, chatID int64, msgID int, emoji string) error {
 	r := []map[string]any{}
 	if emoji != "" {
