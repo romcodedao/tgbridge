@@ -888,3 +888,14 @@ func TestForwardedPrefixNotParsed(t *testing.T) {
 		t.Fatalf("model=%q", tp.Model)
 	}
 }
+
+func TestPrefixRefusedWhileBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(778, owner, "SLOW x"))
+	eventually(t, func() bool { return h.b.mgr.Busy("778") })
+	h.b.HandleUpdate(bg, msg(778, owner, "@haiku hi"))
+	eventually(t, func() bool { return h.tg.textContains("Claude is still working; resend when this turn finishes.") })
+	if tp, _ := h.st.Topic(778); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}

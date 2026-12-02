@@ -3,11 +3,15 @@ package bot
 import (
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // parsePrefix splits a leading "@model:effort" token (either part optional, known values only) off text.
 func parsePrefix(text string) (model, effort, rest string, ok bool) {
-	tok, rest, _ := strings.Cut(text, " ")
+	tok, rest := text, ""
+	if i := strings.IndexFunc(text, unicode.IsSpace); i >= 0 {
+		tok, rest = text[:i], text[i:]
+	}
 	if !strings.HasPrefix(tok, "@") {
 		return "", "", "", false
 	}

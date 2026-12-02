@@ -12,6 +12,8 @@ func TestParsePrefix(t *testing.T) {
 		{"@:high do", "", "high", "do", true},
 		{"@Sonnet:HIGH x", "sonnet", "high", "x", true},
 		{"@sonnet: x", "sonnet", "", "x", true},
+		{"@sonnet\nfix it", "sonnet", "", "fix it", true},
+		{"@haiku\tx", "haiku", "", "x", true},
 		{"@bob hi", "", "", "", false},
 		{"@sonnetx hi", "", "", "", false},
 		{"@sonnet:ultra hi", "", "", "", false},
