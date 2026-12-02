@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/romcodedao/tgbridge/internal/config"
 	"github.com/romcodedao/tgbridge/internal/streamjson"
 )
 
@@ -200,15 +200,16 @@ func TestManagerStopInterrupts(t *testing.T) {
 }
 
 func TestBuildArgsAndCleanEnv(t *testing.T) {
-	c := config.Defaults()
-	c.Model = "haiku"
-	args := strings.Join(BuildArgs(c, "/s.json", "sid-1", "SYS"), " ")
+	args := strings.Join(BuildArgs("/s.json", "sid-1", "SYS", "haiku", "high"), " ")
 	for _, want := range []string{"-p", "--input-format stream-json", "--output-format stream-json", "--include-partial-messages", "--verbose",
 		"--thinking-display summarized", "--permission-prompt-tool mcp__tgbridge__approve", "--settings /s.json",
-		"--disallowedTools mcp__tgbridge__telegram_handoff", "--append-system-prompt SYS", "--model haiku", "--resume sid-1"} {
+		"--disallowedTools mcp__tgbridge__telegram_handoff", "--append-system-prompt SYS", "--model haiku", "--effort high", "--resume sid-1"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args missing %q: %s", want, args)
 		}
+	}
+	if a := strings.Join(BuildArgs("/s.json", "", "", "", ""), " "); strings.Contains(a, "--model") || strings.Contains(a, "--effort") {
+		t.Fatalf("empty model/effort must pass no flags: %s", a)
 	}
 	env := CleanEnv([]string{"PATH=/bin", "ORCA_TERMINAL_HANDLE=x", "CLAUDE_CODE_SESSION_ID=y", "CLAUDECODE=1", "TGBRIDGE_TOKEN=secret", "HOME=/h"})
 	if !slices.Equal(env, []string{"PATH=/bin", "HOME=/h"}) {
@@ -302,5 +303,53 @@ func TestShutdownDoesNotStartWaiters(t *testing.T) {
 	defer mu.Unlock()
 	if starts != 1 {
 		t.Fatalf("starts=%d (a waiter was started during shutdown)", starts)
+	}
+}
+
+func TestManagerBusyWhileStarting(t *testing.T) {
+	release := make(chan struct{})
+	m := NewManager(ManagerConfig{MaxLive: 1, IdleTimeout: time.Hour, ReapEvery: 20 * time.Millisecond},
+		func(ctx context.Context, s Spec) (*Session, error) { <-release; return Start(ctx, s) })
+	defer m.Shutdown()
+	defer close(release)
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
+	waitFor(t, func() bool { return m.Busy("a") }) // start is still blocked, so only the queued text can make it busy
+}
+
+func TestManagerStopCancelsWaiter(t *testing.T) {
+	m := newMgr(1, time.Hour)
+	defer m.Shutdown()
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "SLOW", r.sink("a"))
+	waitFor(t, func() bool { return m.Busy("a") })
+	m.Submit(context.Background(), "b", func() Spec { return fakeSpec("b") }, "later", r.sink("b"))
+	if !m.Stop("b") || m.Busy("b") {
+		t.Fatal("waiting message not cancelled")
+	}
+	waitFor(t, func() bool { return len(r.results("a")) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if len(r.results("b")) != 0 {
+		t.Fatal("cancelled message still ran")
+	}
+	m.Submit(context.Background(), "b", func() Spec { return fakeSpec("b") }, "again", r.sink("b"))
+	waitFor(t, func() bool { return len(r.results("b")) == 1 })
+}
+
+func TestManagerCancelledStartFailureIsSilent(t *testing.T) {
+	release := make(chan struct{})
+	m := NewManager(ManagerConfig{MaxLive: 1, IdleTimeout: time.Hour, ReapEvery: 20 * time.Millisecond},
+		func(ctx context.Context, s Spec) (*Session, error) { <-release; return nil, errors.New("boom") })
+	defer m.Shutdown()
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
+	waitFor(t, func() bool { return m.Busy("a") })
+	if !m.Stop("a") {
+		t.Fatal("stop while starting did not cancel")
+	}
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	if r.has("a", streamjson.Crashed{Err: "boom"}) {
+		t.Fatal("crash reported for a cancelled message")
 	}
 }

@@ -31,7 +31,9 @@ type Topic struct {
 	TranscriptPath  string    `json:"transcript_path,omitempty"`
 	Offset          int64     `json:"offset,omitempty"`
 	CarryOver       string    `json:"carry_over,omitempty"`
-	Mode            string    `json:"mode,omitempty"` // ask | auto | full; empty = config default
+	Mode            string    `json:"mode,omitempty"`   // ask | auto | full; empty = config default
+	Model           string    `json:"model,omitempty"`  // empty = Defaults, then config
+	Effort          string    `json:"effort,omitempty"` // empty = Defaults
 }
 
 type Approval struct {
@@ -41,7 +43,14 @@ type Approval struct {
 	Expires  time.Time `json:"expires"`
 }
 
+// Defaults apply to topics that set no model/effort of their own.
+type Defaults struct {
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
 type state struct {
+	Defaults  Defaults            `json:"defaults"`
 	Topics    map[int]Topic       `json:"topics"`
 	Approvals map[string]Approval `json:"approvals"`
 }
@@ -86,6 +95,19 @@ func (s *Store) save() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+func (s *Store) Defaults() Defaults {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.Defaults
+}
+
+func (s *Store) SetDefaults(d Defaults) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.Defaults = d
+	return s.save()
 }
 
 func (s *Store) Topic(id int) (Topic, bool) {

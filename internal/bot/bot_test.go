@@ -458,6 +458,27 @@ func TestModeSetsPermissionFlag(t *testing.T) {
 	eventually(t, func() bool { return h.tg.textContains("Usage: /mode") })
 }
 
+func TestSpecModelEffortPrecedence(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Model = "opus" })
+	h.st.PutTopic(store.Topic{ThreadID: 770, Kind: store.KindEngine})
+	h.st.PutTopic(store.Topic{ThreadID: 771, Kind: store.KindEngine})
+	args := func(th int) string { return strings.Join(h.b.spec(th).Args, " ") }
+	if a := args(770); !strings.Contains(a, "--model opus") || strings.Contains(a, "--effort") {
+		t.Fatalf("args=%s", a)
+	}
+	h.st.SetDefaults(store.Defaults{Model: "sonnet", Effort: "low"})
+	if a := args(770); !strings.Contains(a, "--model sonnet") || !strings.Contains(a, "--effort low") {
+		t.Fatalf("args=%s", a)
+	}
+	h.st.UpdateTopic(770, func(t *store.Topic) { t.Model, t.Effort = "haiku", "high" })
+	if a := args(770); !strings.Contains(a, "--model haiku") || !strings.Contains(a, "--effort high") {
+		t.Fatalf("args=%s", a)
+	}
+	if a := args(771); !strings.Contains(a, "--model sonnet") {
+		t.Fatalf("args=%s", a)
+	}
+}
+
 func TestModeDefaultFromConfig(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.Engine.PermissionMode = "auto" })
 	h.st.PutTopic(store.Topic{ThreadID: 763, Kind: store.KindEngine})
@@ -732,5 +753,223 @@ func TestSessionsNoCloseHintWhenOrcaOn(t *testing.T) {
 	eventually(t, func() bool { return h.tg.textContains("handed off") })
 	if h.tg.textContains("/close") {
 		t.Fatal("close hint shown while handoff works")
+	}
+}
+
+func TestModelCommandRestartsTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(772, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("772") })
+	before, _ := h.st.Topic(772)
+	h.b.HandleUpdate(bg, msg(772, owner, "/model sonnet"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.Model == "sonnet" })
+	eventually(t, func() bool { return !h.b.mgr.Live("772") })
+	if !strings.Contains(strings.Join(h.b.spec(772).Args, " "), "--model sonnet") {
+		t.Fatal("spec lacks --model sonnet")
+	}
+	h.b.HandleUpdate(bg, msg(772, owner, "again"))
+	eventually(t, func() bool { return h.tg.textContains("echo:again") })
+	if after, _ := h.st.Topic(772); after.ClaudeSessionID != before.ClaudeSessionID {
+		t.Fatalf("session changed: %s -> %s", before.ClaudeSessionID, after.ClaudeSessionID)
+	}
+	h.b.HandleUpdate(bg, msg(772, owner, "/model default"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.Model == "" })
+}
+
+func TestEffortInGeneralSetsDefault(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/effort high"))
+	eventually(t, func() bool { return h.st.Defaults().Effort == "high" })
+	h.b.HandleUpdate(bg, msg(0, owner, "start something"))
+	eventually(t, func() bool {
+		for _, tp := range h.st.Topics() {
+			if strings.Contains(strings.Join(h.b.spec(tp.ThreadID).Args, " "), "--effort high") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestModelNoArgShowsButtons(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 773, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(773, owner, "/model"))
+	eventually(t, func() bool { return h.tg.textContains("m:773:haiku") })
+	if !h.tg.textContains("Model: ") || !h.tg.textContains("(default: ") {
+		t.Fatal("status text missing")
+	}
+}
+
+func TestModelBadArg(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 775, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(775, owner, "/model gpt"))
+	eventually(t, func() bool { return h.tg.textContains("Usage: /model") })
+	h.b.HandleUpdate(bg, msg(775, owner, "/effort xhigh"))
+	eventually(t, func() bool { return h.tg.textContains("Usage: /effort") })
+}
+
+func TestModelCallback(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 774, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner, "e:774:low"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(774); return tp.Effort == "low" })
+}
+
+func TestModelRefusedWhileBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(776, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(776); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("776") })
+	h.b.HandleUpdate(bg, msg(776, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("776") })
+	h.b.HandleUpdate(bg, msg(776, owner, "/model haiku"))
+	eventually(t, func() bool { return h.tg.textContains("send /model again") })
+	if tp, _ := h.st.Topic(776); tp.Model != "" {
+		t.Fatalf("model changed while busy: %s", tp.Model)
+	}
+}
+
+func TestModelDefaultNamesFallback(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.SetDefaults(store.Defaults{Model: "sonnet"})
+	h.st.PutTopic(store.Topic{ThreadID: 777, Kind: store.KindEngine, Model: "haiku"})
+	h.b.HandleUpdate(bg, msg(777, owner, "/model default"))
+	eventually(t, func() bool { return h.tg.textContains("default (sonnet)") })
+}
+
+func TestPrefixInGeneralStartsOnModel(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "@sonnet:low hi"))
+	eventually(t, func() bool { return h.tg.textContains("echo:hi") })
+	tp := h.st.Topics()
+	if len(tp) != 1 || tp[0].Model != "sonnet" || tp[0].Effort != "low" {
+		t.Fatalf("topics=%+v", tp)
+	}
+	if a := strings.Join(h.b.spec(tp[0].ThreadID).Args, " "); !strings.Contains(a, "--model sonnet --effort low") {
+		t.Fatalf("args=%s", a)
+	}
+}
+
+func TestPrefixInTopicApplies(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 775, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(775, owner, "@haiku"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(775); return tp.Model == "haiku" })
+	eventually(t, func() bool { return h.tg.textContains("✅ Model haiku") })
+	if h.tg.textContains("echo:") {
+		t.Fatal("prefix-only message reached Claude")
+	}
+}
+
+func TestPrefixUnknownLeftInText(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(776, owner, "@bob hi"))
+	eventually(t, func() bool { return h.tg.textContains("echo:@bob hi") })
+}
+
+func TestNewWithPrefix(t *testing.T) {
+	dir := t.TempDir()
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/new @sonnet "+dir+" task"))
+	eventually(t, func() bool { return h.tg.textContains("echo:task") })
+	tp := h.st.Topics()
+	if len(tp) != 1 || tp[0].Cwd != dir || tp[0].Model != "sonnet" {
+		t.Fatalf("topics=%+v", tp)
+	}
+}
+
+func TestForwardedPrefixNotParsed(t *testing.T) {
+	h := newHarness(t, nil)
+	m := msg(777, owner, "@sonnet hi")
+	m.Message.ForwardOrigin = map[string]any{"type": "user"}
+	h.b.HandleUpdate(bg, m)
+	eventually(t, func() bool { return h.tg.textContains("echo:") })
+	if tp, _ := h.st.Topic(777); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}
+
+func TestPrefixRefusedWhileBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(778, owner, "SLOW x"))
+	eventually(t, func() bool { return h.b.mgr.Busy("778") })
+	h.b.HandleUpdate(bg, msg(778, owner, "@haiku hi"))
+	eventually(t, func() bool { return h.tg.textContains("Claude is still working; resend when this turn finishes.") })
+	if tp, _ := h.st.Topic(778); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}
+
+func TestGeneralChoiceWording(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/model sonnet"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Topics without their own choice now use model sonnet") })
+	h.b.HandleUpdate(bg, msg(0, owner, "/effort"))
+	eventually(t, func() bool { return h.tg.textContains("Effort for topics without their own choice: ") })
+	if h.tg.textContains("(default: ") {
+		t.Fatal("General status repeats the default")
+	}
+}
+
+func TestChoiceNoArgInNonEngineTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 777, Kind: store.KindHandoff})
+	h.b.HandleUpdate(bg, msg(777, owner, "/model"))
+	eventually(t, func() bool { return h.tg.textContains("Use /model inside a session topic or in General.") })
+	if h.tg.textContains("m:777:haiku") {
+		t.Fatal("buttons shown in a non-engine topic")
+	}
+}
+
+func TestPrefixConfirmationCapitalised(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 778, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(778, owner, "@:high"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Effort high") })
+	h.b.HandleUpdate(bg, msg(778, owner, "@sonnet:low"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Model sonnet · effort low") })
+}
+
+func TestStopCancelsMessageWaitingForSlot(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Engine.MaxLive = 1 })
+	h.b.HandleUpdate(bg, msg(780, owner, "SLOW one"))
+	eventually(t, func() bool { return h.b.mgr.Busy(key(780)) })
+	h.b.HandleUpdate(bg, msg(781, owner, "two"))
+	eventually(t, func() bool { return h.tg.textContains("All Claude slots are busy") })
+	h.b.HandleUpdate(bg, msg(781, owner, "/stop"))
+	eventually(t, func() bool { return h.tg.textContains("Cancelled the waiting message") })
+	eventually(t, func() bool { return h.tg.textContains("echo:SLOW one") && !h.b.mgr.Busy(key(780)) })
+	time.Sleep(300 * time.Millisecond)
+	if h.tg.textContains("echo:two") {
+		t.Fatal("cancelled message still ran")
+	}
+	h.b.HandleUpdate(bg, msg(781, owner, "three"))
+	eventually(t, func() bool { return h.tg.textContains("echo:three") })
+}
+
+func TestNativeStopCancelsMessageWaitingForSlot(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Engine.MaxLive = 1 })
+	h.b.HandleUpdate(bg, msg(782, owner, "SLOW one"))
+	eventually(t, func() bool { return h.b.mgr.Busy(key(782)) })
+	h.b.HandleUpdate(bg, msg(783, owner, "two"))
+	var draft int64
+	eventually(t, func() bool {
+		for _, c := range h.tg.find("sendRichMessageDraft") {
+			if int(c.Body["message_thread_id"].(float64)) == 783 {
+				draft = int64(c.Body["draft_id"].(float64))
+				return true
+			}
+		}
+		return false
+	})
+	h.b.HandleUpdate(bg, telegram.Update{StoppedMessageGeneration: &telegram.GenerationStopped{Chat: telegram.Chat{ID: owner, Type: "private"}, MessageThreadID: 783, DraftID: draft}})
+	eventually(t, func() bool { return h.tg.textContains("Cancelled the waiting message") })
+	eventually(t, func() bool { return h.tg.textContains("echo:SLOW one") && !h.b.mgr.Busy(key(782)) })
+	h.b.HandleUpdate(bg, msg(783, owner, "three"))
+	eventually(t, func() bool { return h.tg.textContains("echo:three") && !h.b.mgr.Busy(key(783)) })
+	time.Sleep(100 * time.Millisecond)
+	if h.tg.textContains("echo:two") || h.tg.textContains("stopped") {
+		t.Fatal("cancelled message ran, or the next reply was marked stopped")
 	}
 }

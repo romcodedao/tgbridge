@@ -74,7 +74,7 @@ func (b *Bot) spec(thread int) engine.Spec {
 	if cwd == "" {
 		cwd = b.cfg.DefaultCwd
 	}
-	args := append(engine.BuildArgs(b.cfg, b.settingsPath, tp.ClaudeSessionID, b.prompt()), "--mcp-config", b.mcpConfigFor(thread))
+	args := append(engine.BuildArgs(b.settingsPath, tp.ClaudeSessionID, b.prompt(), b.model(tp), b.effort(tp)), "--mcp-config", b.mcpConfigFor(thread))
 	if m := config.PermissionModes[b.mode(tp)]; m != "" {
 		args = append(args, "--permission-mode", m)
 	}
@@ -237,7 +237,7 @@ func (b *Bot) onStopDraft(ctx context.Context, thread int, draftID int64) {
 	}
 	b.mu.Unlock()
 	if match {
-		b.mgr.Stop(key(thread))
+		b.stopThread(ctx, thread)
 	}
 }
 
@@ -251,7 +251,12 @@ func (b *Bot) stopThread(ctx context.Context, thread int) bool {
 	if !b.mgr.Busy(key(thread)) {
 		return false
 	}
-	b.mgr.Stop(key(thread))
+	if b.mgr.Stop(key(thread)) { // it never started, so no turn will render the stop
+		b.mu.Lock()
+		delete(b.turns, thread)
+		b.mu.Unlock()
+		b.reply(ctx, b.chat(), thread, "⏹ Cancelled the waiting message.")
+	}
 	return true
 }
 

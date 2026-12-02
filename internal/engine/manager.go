@@ -123,24 +123,32 @@ func (m *Manager) launch(ctx context.Context, e *entry) {
 	s, err := m.start(ctx, sp)
 	if err != nil {
 		m.mu.Lock()
+		cancelled := len(e.queue) == 0 // Stop dropped the message while it was starting
 		e.queue, e.starting = nil, false
 		sink := e.sink
 		m.mu.Unlock()
-		sink(streamjson.Crashed{Err: err.Error()})
+		if !cancelled {
+			sink(streamjson.Crashed{Err: err.Error()})
+		}
 		return
 	}
 	m.mu.Lock()
 	e.sess, e.starting = s, false
-	m.mu.Unlock()
 	m.pumps.Add(1)
 	go m.pump(e, s)
-	m.next(e, s)
+	m.sendNext(e, s) // under the same lock, so Stop sees either no session or a busy one
+	m.mu.Unlock()
 }
 
 // next sends the next queued text if the session is idle.
 func (m *Manager) next(e *entry, s *Session) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sendNext(e, s)
+}
+
+// sendNext is next with mu held.
+func (m *Manager) sendNext(e *entry, s *Session) {
 	if e.sess != s || s.Busy() || len(e.queue) == 0 {
 		return
 	}
@@ -204,21 +212,29 @@ func (m *Manager) Busy(key string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.entries[key]
-	return e != nil && e.sess != nil && (e.sess.Busy() || len(e.queue) > 0)
+	return e != nil && (len(e.queue) > 0 || e.sess != nil && e.sess.Busy())
 }
 
-// Stop interrupts the running turn and drops queued messages.
-func (m *Manager) Stop(key string) {
+// Stop interrupts the running turn and drops queued messages. It reports true when key had no
+// process yet, so the waiting message was cancelled and there is nothing to interrupt.
+func (m *Manager) Stop(key string) bool {
 	m.mu.Lock()
 	e := m.entries[key]
-	if e == nil || e.sess == nil {
+	if e == nil {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	e.queue = nil
+	if e.sess == nil {
+		e.waiting = false
+		m.dropWaiter(key)
+		m.mu.Unlock()
+		return true
+	}
 	s := e.sess
 	m.mu.Unlock()
 	s.Interrupt()
+	return false
 }
 
 // Close ends key's process and forgets it (queued texts are dropped; see Reset).
@@ -236,17 +252,22 @@ func (m *Manager) Reset(key string) []string {
 		e.queue = nil
 		e.sink = func(streamjson.Event) {}
 	}
-	for i, w := range m.waiters {
-		if w == key {
-			m.waiters = append(m.waiters[:i], m.waiters[i+1:]...)
-			break
-		}
-	}
+	m.dropWaiter(key)
 	m.mu.Unlock()
 	if e != nil && e.sess != nil {
 		e.sess.Close()
 	}
 	return queued
+}
+
+// dropWaiter removes key from the slot queue. Caller holds mu.
+func (m *Manager) dropWaiter(key string) {
+	for i, w := range m.waiters {
+		if w == key {
+			m.waiters = append(m.waiters[:i], m.waiters[i+1:]...)
+			return
+		}
+	}
 }
 
 func (m *Manager) stopping() bool {
