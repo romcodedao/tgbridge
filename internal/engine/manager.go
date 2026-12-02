@@ -204,7 +204,7 @@ func (m *Manager) Busy(key string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.entries[key]
-	return e != nil && e.sess != nil && (e.sess.Busy() || len(e.queue) > 0)
+	return e != nil && (len(e.queue) > 0 || e.sess != nil && e.sess.Busy())
 }
 
 // Stop interrupts the running turn and drops queued messages.

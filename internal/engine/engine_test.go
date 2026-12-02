@@ -304,3 +304,17 @@ func TestShutdownDoesNotStartWaiters(t *testing.T) {
 		t.Fatalf("starts=%d (a waiter was started during shutdown)", starts)
 	}
 }
+
+func TestManagerBusyWhileStarting(t *testing.T) {
+	release := make(chan struct{})
+	m := NewManager(ManagerConfig{MaxLive: 1, IdleTimeout: time.Hour, ReapEvery: 20 * time.Millisecond},
+		func(ctx context.Context, s Spec) (*Session, error) { <-release; return Start(ctx, s) })
+	defer m.Shutdown()
+	defer close(release)
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
+	time.Sleep(100 * time.Millisecond) // let Submit queue and block in start
+	if !m.Busy("a") {
+		t.Fatal("not busy while starting with a queued message")
+	}
+}
