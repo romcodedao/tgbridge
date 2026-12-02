@@ -313,8 +313,5 @@ func TestManagerBusyWhileStarting(t *testing.T) {
 	defer close(release)
 	r := &sinkRec{evs: map[string][]streamjson.Event{}}
 	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
-	time.Sleep(100 * time.Millisecond) // let Submit queue and block in start
-	if !m.Busy("a") {
-		t.Fatal("not busy while starting with a queued message")
-	}
+	waitFor(t, func() bool { return m.Busy("a") }) // start is still blocked, so only the queued text can make it busy
 }
