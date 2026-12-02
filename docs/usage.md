@@ -24,6 +24,7 @@
 | *(message in a topic)* | Continue that session |
 | `/new [path] <task>` | New session, optionally in a folder (`/new ~/src/app fix the build`) |
 | `/sessions` | Telegram sessions (and, with Orca on, Orca agents with 📲 Hand off buttons) |
+| `/settings`, `/status` | This topic's settings and the bridge status, with buttons to change mode, model and effort |
 | `/status <orca-session-id>` | Orca only: last messages of an Orca agent |
 | `/stop` | Interrupt the running turn (same as the ⏹ button) |
 | `/reset`, `/clear` | Fresh conversation in this topic |
@@ -87,3 +88,9 @@ Long conversations cost more and answer worse, so tgbridge keeps them small:
 - At most **3** Claude processes run at once. Others wait, with buttons to stop a running one.
 
 All of these are settings: see [configuration](configuration.md).
+
+## Settings panel
+
+`/settings` (or `/status` with no argument) shows one message with this topic's folder, mode, model, effort, context size and whether Claude is working, then the bridge's version, uptime, open and running sessions and its defaults. Each value says where it comes from: `topic` (set here), `General default`, `config` (config.yaml) or `Claude's default`.
+
+Buttons under the panel change mode, model and effort for the topic and update the panel in place; `default` clears the topic's own choice. In General the buttons set the model and effort default for topics without their own choice, and there are no mode buttons (mode comes from config.yaml). While Claude is working in a topic, a button only shows a popup and changes nothing: press it again when the turn finishes.

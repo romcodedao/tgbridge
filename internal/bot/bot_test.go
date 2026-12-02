@@ -985,6 +985,7 @@ Send any message in General to start a new session (one topic each). Messages in
 /mode ask|auto|full — how much Claude may do without asking (this topic)
 /model opus|sonnet|haiku — model for this topic (in General: the default for all topics)
 /effort low|medium|high — thinking effort for this topic (in General: the default for all topics)
+/settings or /status — this topic's settings and bridge status, with buttons
 /compact — shrink this conversation's context
 /close or /exit — end this session
 /whoami — your Telegram user ID`
@@ -1133,5 +1134,78 @@ func TestSetSettingRules(t *testing.T) {
 	}
 	if tp, _ := h.st.Topic(892); tp.Mode != "" {
 		t.Fatalf("mode changed while busy: %s", tp.Mode)
+	}
+}
+
+func TestSettingsPanelTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 880, Kind: store.KindEngine, Title: "a<b", Model: "haiku"})
+	h.b.HandleUpdate(bg, msg(880, owner, "/settings"))
+	eventually(t, func() bool { return h.tg.textContains("s:880:mode:full") })
+	for _, s := range []string{"Model: haiku (topic)", "a&lt;b", "long polling", "✓ haiku"} {
+		if !h.tg.textContains(s) {
+			t.Errorf("missing %q", s)
+		}
+	}
+	for _, s := range []string{h.b.cfg.StateDir, h.b.cfg.DefaultCwd} {
+		if h.tg.textContains(s) {
+			t.Errorf("leaks %q", s)
+		}
+	}
+}
+
+func TestSettingsPanelGeneral(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/settings"))
+	eventually(t, func() bool { return h.tg.textContains("s:0:model:opus") })
+	if h.tg.textContains("s:0:mode:") {
+		t.Fatal("General has mode buttons")
+	}
+}
+
+func TestStatusNoArgShowsPanel(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/status"))
+	eventually(t, func() bool { return h.tg.textContains("<b>Bridge</b>") })
+	h.b.HandleUpdate(bg, msg(0, owner, "/status abc"))
+	eventually(t, func() bool { return h.tg.textContains(orcaOff) })
+}
+
+func TestSettingsButtonEdits(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner, "s:882:effort:low"))
+	eventually(t, func() bool { return h.tg.textContains("Effort: low (topic)") && len(h.tg.find("editMessageText")) > 0 })
+	if tp, _ := h.st.Topic(882); tp.Effort != "low" {
+		t.Fatalf("effort=%q", tp.Effort)
+	}
+	if len(h.tg.find("sendMessage")) > 0 {
+		t.Fatal("button sent a chat message")
+	}
+}
+
+func TestSettingsButtonBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(883, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(883); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("883") })
+	h.b.HandleUpdate(bg, msg(883, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("883") })
+	h.b.HandleUpdate(bg, cb(owner, "s:883:model:opus"))
+	eventually(t, func() bool { return h.tg.textContains("Claude is still working") })
+	if len(h.tg.find("editMessageText")) > 0 {
+		t.Fatal("panel edited while busy")
+	}
+	if tp, _ := h.st.Topic(883); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}
+
+func TestSettingsButtonNotOwner(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner+1, "s:882:effort:low"))
+	eventually(t, func() bool { return h.tg.textContains("Not allowed.") })
+	if tp, _ := h.st.Topic(882); tp.Effort != "" {
+		t.Fatal("effort changed")
 	}
 }

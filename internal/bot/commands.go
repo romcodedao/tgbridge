@@ -32,6 +32,7 @@ var commandList = []botCommand{
 	{Name: "mode", Args: "ask|auto|full", Desc: "how much Claude may do without asking (this topic)"},
 	{Name: "model", Args: "opus|sonnet|haiku", Desc: "model for this topic (in General: the default for all topics)"},
 	{Name: "effort", Args: "low|medium|high", Desc: "thinking effort for this topic (in General: the default for all topics)"},
+	{Name: "settings", Aliases: []string{"status"}, Desc: "this topic's settings and bridge status, with buttons"},
 	{Name: "compact", Desc: "shrink this conversation's context"},
 	{Name: "close", Aliases: []string{"exit"}, Desc: "end this session"},
 	{Name: "handoff", Args: "off", Desc: "stop forwarding a handed-off Orca session", Orca: true},
@@ -86,7 +87,7 @@ const orcaOff = "The Orca integration is off (orca_enabled in config.yaml)."
 // command handles a slash command; false means "not ours, send it to Claude".
 func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string) bool {
 	thread := m.MessageThreadID
-	if (cmd == "/status" || cmd == "/handoff") && b.orca == nil {
+	if (cmd == "/status" && arg != "" || cmd == "/handoff") && b.orca == nil {
 		b.reply(ctx, b.chat(), thread, orcaOff)
 		return true
 	}
@@ -113,9 +114,9 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 		b.newSession(ctx, cwd, titleFrom(task), task, nil, model, effort)
 	case "/sessions":
 		b.sessions(ctx, thread)
-	case "/status":
-		if b.orca == nil || arg == "" {
-			b.reply(ctx, b.chat(), thread, "Usage: /status <orca-session-id> (see /sessions)")
+	case "/settings", "/status":
+		if arg == "" || cmd == "/settings" {
+			b.showPanel(ctx, thread)
 			return true
 		}
 		out, err := b.orca.Read(ctx, arg, 10)
@@ -443,6 +444,9 @@ func (b *Bot) onCallback(ctx context.Context, q *telegram.CallbackQuery) {
 		thread, _ := strconv.Atoi(th)
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "OK")
 		b.setChoice(ctx, thread, map[string]string{"m": "model", "e": "effort"}[kind], v)
+		return
+	case "s":
+		b.onSettingsCallback(ctx, q, rest)
 		return
 	case "x":
 		th, c, _ := strings.Cut(rest, ":")
