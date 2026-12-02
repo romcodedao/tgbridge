@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -26,7 +27,7 @@ type botCommand struct {
 var commandList = []botCommand{
 	{Name: "new", Args: "[path] <task>", Desc: "new session (optionally in a folder)"},
 	{Name: "sessions", Desc: "list sessions"},
-	{Name: "status", Args: "<orca-session>", Desc: "last messages of an Orca agent", Orca: true},
+	{Name: "status", Args: "<orca-session>", Desc: "last messages of an Orca agent (no argument: settings panel)", Orca: true},
 	{Name: "stop", Desc: "interrupt the running turn"},
 	{Name: "reset", Aliases: []string{"clear"}, Desc: "fresh conversation in this topic"},
 	{Name: "mode", Args: "ask|auto|full", Desc: "how much Claude may do without asking (this topic)"},
@@ -191,8 +192,11 @@ func (b *Bot) setMode(ctx context.Context, thread int, arg string) {
 		b.reply(ctx, b.chat(), thread, "Usage: /mode ask|auto|full\nNow: "+modeHelp[b.mode(tp)])
 		return
 	}
-	if err := b.SetSetting(thread, "mode", arg); err != nil {
+	if err := b.SetSetting(thread, "mode", arg); errors.Is(err, ErrBusy) {
 		b.reply(ctx, b.chat(), thread, "Claude is still working; send /mode again when this turn finishes.")
+		return
+	} else if err != nil {
+		b.reply(ctx, b.chat(), thread, "/mode: "+err.Error())
 		return
 	}
 	b.reply(ctx, b.chat(), thread, "✅ Mode "+modeHelp[arg])
@@ -273,7 +277,10 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		if kind == "model" {
 			fallback = b.cfg.Model
 		}
-		b.SetSetting(0, kind, arg) // arg is already validated
+		if err := b.SetSetting(0, kind, arg); err != nil {
+			b.reply(ctx, b.chat(), 0, cmd+": "+err.Error())
+			return
+		}
 		shown := blank(val)
 		if arg == "default" {
 			shown = "default (" + blank(fallback) + ")"
@@ -285,8 +292,11 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		b.reply(ctx, b.chat(), thread, "Use "+cmd+" inside a session topic or in General.")
 		return
 	}
-	if err := b.SetSetting(thread, kind, arg); err != nil {
+	if err := b.SetSetting(thread, kind, arg); errors.Is(err, ErrBusy) {
 		b.reply(ctx, b.chat(), thread, "Claude is still working; send "+cmd+" again when this turn finishes.")
+		return
+	} else if err != nil {
+		b.reply(ctx, b.chat(), thread, cmd+": "+err.Error())
 		return
 	}
 	tp, _ = b.st.Topic(thread)

@@ -90,7 +90,11 @@ func (b *Bot) onSettingsCallback(ctx context.Context, q *telegram.CallbackQuery,
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "")
 		return
 	}
-	thread, _ := strconv.Atoi(f[0])
+	thread, err := strconv.Atoi(f[0])
+	if err != nil { // never fall through to thread 0, the General defaults
+		b.tg.AnswerCallbackQuery(ctx, q.ID, "")
+		return
+	}
 	if err := b.SetSetting(thread, f[1], f[2]); err != nil {
 		b.tg.AnswerCallbackQuery(ctx, q.ID, err.Error())
 		return

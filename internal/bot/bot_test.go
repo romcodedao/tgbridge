@@ -994,7 +994,7 @@ const oldHelpOrca = `
 
 <b>Orca</b> (orca_enabled)
 /sessions also lists Orca agents, with 📲 Hand off buttons
-/status &lt;orca-session&gt; — last messages of an Orca agent
+/status &lt;orca-session&gt; — last messages of an Orca agent (no argument: settings panel)
 /handoff off — stop forwarding a handed-off Orca session`
 
 func TestHelpTextUnchanged(t *testing.T) {
@@ -1207,5 +1207,14 @@ func TestSettingsButtonNotOwner(t *testing.T) {
 	eventually(t, func() bool { return h.tg.textContains("Not allowed.") })
 	if tp, _ := h.st.Topic(882); tp.Effort != "" {
 		t.Fatal("effort changed")
+	}
+}
+
+func TestSettingsButtonBadThread(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, cb(owner, "s:x:model:opus"))
+	eventually(t, func() bool { return len(h.tg.find("answerCallbackQuery")) > 0 })
+	if d := h.st.Defaults(); d.Model != "" {
+		t.Fatalf("bad thread changed the General default: %+v", d)
 	}
 }

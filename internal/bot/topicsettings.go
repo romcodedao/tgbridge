@@ -147,8 +147,7 @@ func (b *Bot) SetSetting(thread int, what, value string) error {
 		} else {
 			d.Effort = v
 		}
-		b.st.SetDefaults(d)
-		return nil
+		return b.st.SetDefaults(d)
 	}
 	if tp, ok := b.st.Topic(thread); !ok || tp.Kind != store.KindEngine {
 		return ErrNotSession
