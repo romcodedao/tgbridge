@@ -947,3 +947,29 @@ func TestStopCancelsMessageWaitingForSlot(t *testing.T) {
 	h.b.HandleUpdate(bg, msg(781, owner, "three"))
 	eventually(t, func() bool { return h.tg.textContains("echo:three") })
 }
+
+func TestNativeStopCancelsMessageWaitingForSlot(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Engine.MaxLive = 1 })
+	h.b.HandleUpdate(bg, msg(782, owner, "SLOW one"))
+	eventually(t, func() bool { return h.b.mgr.Busy(key(782)) })
+	h.b.HandleUpdate(bg, msg(783, owner, "two"))
+	var draft int64
+	eventually(t, func() bool {
+		for _, c := range h.tg.find("sendRichMessageDraft") {
+			if int(c.Body["message_thread_id"].(float64)) == 783 {
+				draft = int64(c.Body["draft_id"].(float64))
+				return true
+			}
+		}
+		return false
+	})
+	h.b.HandleUpdate(bg, telegram.Update{StoppedMessageGeneration: &telegram.GenerationStopped{Chat: telegram.Chat{ID: owner, Type: "private"}, MessageThreadID: 783, DraftID: draft}})
+	eventually(t, func() bool { return h.tg.textContains("Cancelled the waiting message") })
+	eventually(t, func() bool { return h.tg.textContains("echo:SLOW one") && !h.b.mgr.Busy(key(782)) })
+	h.b.HandleUpdate(bg, msg(783, owner, "three"))
+	eventually(t, func() bool { return h.tg.textContains("echo:three") && !h.b.mgr.Busy(key(783)) })
+	time.Sleep(100 * time.Millisecond)
+	if h.tg.textContains("echo:two") || h.tg.textContains("stopped") {
+		t.Fatal("cancelled message ran, or the next reply was marked stopped")
+	}
+}

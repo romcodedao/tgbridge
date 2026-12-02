@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -333,4 +334,22 @@ func TestManagerStopCancelsWaiter(t *testing.T) {
 	}
 	m.Submit(context.Background(), "b", func() Spec { return fakeSpec("b") }, "again", r.sink("b"))
 	waitFor(t, func() bool { return len(r.results("b")) == 1 })
+}
+
+func TestManagerCancelledStartFailureIsSilent(t *testing.T) {
+	release := make(chan struct{})
+	m := NewManager(ManagerConfig{MaxLive: 1, IdleTimeout: time.Hour, ReapEvery: 20 * time.Millisecond},
+		func(ctx context.Context, s Spec) (*Session, error) { <-release; return nil, errors.New("boom") })
+	defer m.Shutdown()
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
+	waitFor(t, func() bool { return m.Busy("a") })
+	if !m.Stop("a") {
+		t.Fatal("stop while starting did not cancel")
+	}
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	if r.has("a", streamjson.Crashed{Err: "boom"}) {
+		t.Fatal("crash reported for a cancelled message")
+	}
 }

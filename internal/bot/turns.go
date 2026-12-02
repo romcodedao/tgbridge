@@ -237,7 +237,7 @@ func (b *Bot) onStopDraft(ctx context.Context, thread int, draftID int64) {
 	}
 	b.mu.Unlock()
 	if match {
-		b.mgr.Stop(key(thread))
+		b.stopThread(ctx, thread)
 	}
 }
 
