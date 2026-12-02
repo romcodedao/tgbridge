@@ -467,11 +467,11 @@ func TestSpecModelEffortPrecedence(t *testing.T) {
 		t.Fatalf("args=%s", a)
 	}
 	h.st.SetDefaults(store.Defaults{Model: "sonnet", Effort: "low"})
-	if a := args(770); !strings.Contains(a, "--model sonnet --effort low") && !(strings.Contains(a, "--model sonnet") && strings.Contains(a, "--effort low")) {
+	if a := args(770); !strings.Contains(a, "--model sonnet") || !strings.Contains(a, "--effort low") {
 		t.Fatalf("args=%s", a)
 	}
-	h.st.UpdateTopic(770, func(t *store.Topic) { t.Model, t.Effort = "haiku", "max" })
-	if a := args(770); !strings.Contains(a, "--model haiku") || !strings.Contains(a, "--effort max") {
+	h.st.UpdateTopic(770, func(t *store.Topic) { t.Model, t.Effort = "haiku", "high" })
+	if a := args(770); !strings.Contains(a, "--model haiku") || !strings.Contains(a, "--effort high") {
 		t.Fatalf("args=%s", a)
 	}
 	if a := args(771); !strings.Contains(a, "--model sonnet") {
