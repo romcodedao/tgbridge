@@ -207,18 +207,26 @@ func (m *Manager) Busy(key string) bool {
 	return e != nil && (len(e.queue) > 0 || e.sess != nil && e.sess.Busy())
 }
 
-// Stop interrupts the running turn and drops queued messages.
-func (m *Manager) Stop(key string) {
+// Stop interrupts the running turn and drops queued messages. It reports true when key had no
+// process yet, so the waiting message was cancelled and there is nothing to interrupt.
+func (m *Manager) Stop(key string) bool {
 	m.mu.Lock()
 	e := m.entries[key]
-	if e == nil || e.sess == nil {
+	if e == nil {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	e.queue = nil
+	if e.sess == nil {
+		e.waiting = false
+		m.dropWaiter(key)
+		m.mu.Unlock()
+		return true
+	}
 	s := e.sess
 	m.mu.Unlock()
 	s.Interrupt()
+	return false
 }
 
 // Close ends key's process and forgets it (queued texts are dropped; see Reset).
@@ -236,17 +244,22 @@ func (m *Manager) Reset(key string) []string {
 		e.queue = nil
 		e.sink = func(streamjson.Event) {}
 	}
-	for i, w := range m.waiters {
-		if w == key {
-			m.waiters = append(m.waiters[:i], m.waiters[i+1:]...)
-			break
-		}
-	}
+	m.dropWaiter(key)
 	m.mu.Unlock()
 	if e != nil && e.sess != nil {
 		e.sess.Close()
 	}
 	return queued
+}
+
+// dropWaiter removes key from the slot queue. Caller holds mu.
+func (m *Manager) dropWaiter(key string) {
+	for i, w := range m.waiters {
+		if w == key {
+			m.waiters = append(m.waiters[:i], m.waiters[i+1:]...)
+			return
+		}
+	}
 }
 
 func (m *Manager) stopping() bool {

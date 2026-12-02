@@ -315,3 +315,22 @@ func TestManagerBusyWhileStarting(t *testing.T) {
 	go m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "x", r.sink("a"))
 	waitFor(t, func() bool { return m.Busy("a") }) // start is still blocked, so only the queued text can make it busy
 }
+
+func TestManagerStopCancelsWaiter(t *testing.T) {
+	m := newMgr(1, time.Hour)
+	defer m.Shutdown()
+	r := &sinkRec{evs: map[string][]streamjson.Event{}}
+	m.Submit(context.Background(), "a", func() Spec { return fakeSpec("a") }, "SLOW", r.sink("a"))
+	waitFor(t, func() bool { return m.Busy("a") })
+	m.Submit(context.Background(), "b", func() Spec { return fakeSpec("b") }, "later", r.sink("b"))
+	if !m.Stop("b") || m.Busy("b") {
+		t.Fatal("waiting message not cancelled")
+	}
+	waitFor(t, func() bool { return len(r.results("a")) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if len(r.results("b")) != 0 {
+		t.Fatal("cancelled message still ran")
+	}
+	m.Submit(context.Background(), "b", func() Spec { return fakeSpec("b") }, "again", r.sink("b"))
+	waitFor(t, func() bool { return len(r.results("b")) == 1 })
+}

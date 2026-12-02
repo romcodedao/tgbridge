@@ -251,7 +251,12 @@ func (b *Bot) stopThread(ctx context.Context, thread int) bool {
 	if !b.mgr.Busy(key(thread)) {
 		return false
 	}
-	b.mgr.Stop(key(thread))
+	if b.mgr.Stop(key(thread)) { // it never started, so no turn will render the stop
+		b.mu.Lock()
+		delete(b.turns, thread)
+		b.mu.Unlock()
+		b.reply(ctx, b.chat(), thread, "⏹ Cancelled the waiting message.")
+	}
 	return true
 }
 

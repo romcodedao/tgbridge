@@ -930,3 +930,20 @@ func TestPrefixConfirmationCapitalised(t *testing.T) {
 	h.b.HandleUpdate(bg, msg(778, owner, "@sonnet:low"))
 	eventually(t, func() bool { return h.tg.textContains("✅ Model sonnet · effort low") })
 }
+
+func TestStopCancelsMessageWaitingForSlot(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Engine.MaxLive = 1 })
+	h.b.HandleUpdate(bg, msg(780, owner, "SLOW one"))
+	eventually(t, func() bool { return h.b.mgr.Busy(key(780)) })
+	h.b.HandleUpdate(bg, msg(781, owner, "two"))
+	eventually(t, func() bool { return h.tg.textContains("All Claude slots are busy") })
+	h.b.HandleUpdate(bg, msg(781, owner, "/stop"))
+	eventually(t, func() bool { return h.tg.textContains("Cancelled the waiting message") })
+	eventually(t, func() bool { return h.tg.textContains("echo:SLOW one") && !h.b.mgr.Busy(key(780)) })
+	time.Sleep(300 * time.Millisecond)
+	if h.tg.textContains("echo:two") {
+		t.Fatal("cancelled message still ran")
+	}
+	h.b.HandleUpdate(bg, msg(781, owner, "three"))
+	eventually(t, func() bool { return h.tg.textContains("echo:three") })
+}
