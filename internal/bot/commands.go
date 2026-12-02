@@ -192,10 +192,11 @@ func (b *Bot) applyChoice(thread int, model, effort string) (changed bool) {
 		return false
 	}
 	set := func(dst *string, v string) {
-		if v == "default" {
-			v = ""
-		} else if v == "" {
+		switch v {
+		case "":
 			return
+		case "default":
+			v = ""
 		}
 		changed = changed || *dst != v
 		*dst = v
