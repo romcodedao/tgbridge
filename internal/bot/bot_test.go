@@ -1092,3 +1092,46 @@ func TestSettingsSources(t *testing.T) {
 		t.Fatalf("%+v", bs)
 	}
 }
+
+func TestSetSettingRules(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 890, Kind: store.KindHandoff})
+	h.st.PutTopic(store.Topic{ThreadID: 891, Kind: store.KindEngine})
+	for _, c := range []struct {
+		th       int
+		key, val string
+		want     error
+	}{
+		{0, "mode", "full", ErrNotSession},
+		{5, "model", "gpt", ErrBadValue},
+		{5, "color", "red", ErrBadValue},
+		{999, "effort", "low", ErrNotSession},
+		{890, "model", "opus", ErrNotSession},
+		{891, "mode", "auto", nil},
+		{0, "model", "opus", nil},
+	} {
+		if err := h.b.SetSetting(c.th, c.key, c.val); err != c.want {
+			t.Fatalf("%+v: err=%v", c, err)
+		}
+	}
+	if tp, _ := h.st.Topic(891); tp.Mode != "auto" {
+		t.Fatalf("mode=%q", tp.Mode)
+	}
+	if h.st.Defaults().Model != "opus" {
+		t.Fatal("default model not set")
+	}
+	h.b.SetSetting(0, "model", "default")
+	if h.st.Defaults().Model != "" {
+		t.Fatal("default model not cleared")
+	}
+	h.b.HandleUpdate(bg, msg(892, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(892); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("892") })
+	h.b.HandleUpdate(bg, msg(892, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("892") })
+	if err := h.b.SetSetting(892, "mode", "full"); err != ErrBusy {
+		t.Fatalf("err=%v", err)
+	}
+	if tp, _ := h.st.Topic(892); tp.Mode != "" {
+		t.Fatalf("mode changed while busy: %s", tp.Mode)
+	}
+}

@@ -1,8 +1,11 @@
 package bot
 
 import (
+	"errors"
+	"slices"
 	"time"
 
+	"github.com/romcodedao/tgbridge/internal/config"
 	"github.com/romcodedao/tgbridge/internal/store"
 )
 
@@ -106,4 +109,62 @@ func (b *Bot) BridgeStatus() BridgeStatus {
 	none := store.Topic{}
 	s.Mode, s.Model, s.Effort = b.modeValue(none), b.modelValue(none), b.effortValue(none)
 	return s
+}
+
+var ErrBusy, ErrNotSession, ErrBadValue = errors.New("Claude is still working"), errors.New("not a session topic"), errors.New("invalid value")
+
+// SetSetting is the one write path for /mode, /model, /effort and the settings panel.
+// key is "mode", "model" or "effort"; thread 0 sets the General default (model/effort only); "default" clears.
+func (b *Bot) SetSetting(thread int, what, value string) error {
+	var opts []string
+	switch what {
+	case "mode":
+		if _, ok := config.PermissionModes[value]; !ok {
+			return ErrBadValue
+		}
+	case "model", "effort":
+		opts = models
+		if what == "effort" {
+			opts = efforts
+		}
+		if value != "default" && !slices.Contains(opts, value) {
+			return ErrBadValue
+		}
+	default:
+		return ErrBadValue
+	}
+	if thread == 0 {
+		if what == "mode" {
+			return ErrNotSession
+		}
+		d := b.st.Defaults()
+		v := value
+		if v == "default" {
+			v = ""
+		}
+		if what == "model" {
+			d.Model = v
+		} else {
+			d.Effort = v
+		}
+		b.st.SetDefaults(d)
+		return nil
+	}
+	if tp, ok := b.st.Topic(thread); !ok || tp.Kind != store.KindEngine {
+		return ErrNotSession
+	}
+	if b.mgr.Busy(key(thread)) {
+		return ErrBusy
+	}
+	switch what {
+	case "mode":
+		b.st.UpdateTopic(thread, func(t *store.Topic) { t.Mode = value })
+		b.mgr.Close(key(thread)) // the next message resumes the same conversation with the new mode
+	case "model":
+		b.applyChoice(thread, value, "")
+	default:
+		b.applyChoice(thread, "", value)
+	}
+	b.audit.Log(what, map[string]any{"thread": thread, what: value})
+	return nil
 }
