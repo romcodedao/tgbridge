@@ -994,7 +994,7 @@ const oldHelpOrca = `
 
 <b>Orca</b> (orca_enabled)
 /sessions also lists Orca agents, with 📲 Hand off buttons
-/status &lt;orca-session&gt; — last messages of an Orca agent (no argument: settings panel)
+/status &lt;orca-session&gt; — last messages of an Orca agent
 /handoff off — stop forwarding a handed-off Orca session`
 
 func TestHelpTextUnchanged(t *testing.T) {
@@ -1034,8 +1034,11 @@ func TestMenuRegisteredAtStart(t *testing.T) {
 
 func TestMenuWithOrca(t *testing.T) {
 	got := menuNames(t, newHarness(t, func(c *config.Config) { c.OrcaCLI, c.OrcaEnabled = "/o/orca", true }))
-	if got["status"] == "" || got["handoff"] == "" {
-		t.Fatalf("orca commands missing: %v", got)
+	if got["handoff"] == "" || got["settings"] == "" {
+		t.Fatalf("commands missing: %v", got)
+	}
+	if _, ok := got["status"]; ok {
+		t.Fatal("menu lists /status, which can't take its Orca argument from the menu")
 	}
 }
 
@@ -1216,5 +1219,29 @@ func TestSettingsButtonBadThread(t *testing.T) {
 	eventually(t, func() bool { return len(h.tg.find("answerCallbackQuery")) > 0 })
 	if d := h.st.Defaults(); d.Model != "" {
 		t.Fatalf("bad thread changed the General default: %+v", d)
+	}
+}
+
+func TestSetSettingSameModeKeepsProcess(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(890, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(890); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("890") })
+	if err := h.b.SetSetting(890, "mode", h.b.cfg.Engine.PermissionMode); err != nil || !h.b.mgr.Live("890") {
+		t.Fatalf("same mode: err=%v live=%v", err, h.b.mgr.Live("890"))
+	}
+	if err := h.b.SetSetting(890, "mode", "full"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return !h.b.mgr.Live("890") })
+}
+
+func TestSetSettingGeneralIsAudited(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := h.b.SetSetting(0, "effort", "high"); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := os.ReadFile(filepath.Join(h.b.cfg.StateDir, "audit.log"))
+	if !strings.Contains(string(log), `"effort":"high"`) || !strings.Contains(string(log), `"thread":0`) {
+		t.Fatalf("audit log: %s", log)
 	}
 }

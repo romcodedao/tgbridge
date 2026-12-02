@@ -27,7 +27,7 @@ type botCommand struct {
 var commandList = []botCommand{
 	{Name: "new", Args: "[path] <task>", Desc: "new session (optionally in a folder)"},
 	{Name: "sessions", Desc: "list sessions"},
-	{Name: "status", Args: "<orca-session>", Desc: "last messages of an Orca agent (no argument: settings panel)", Orca: true},
+	{Name: "status", Args: "<orca-session>", Desc: "last messages of an Orca agent", Orca: true},
 	{Name: "stop", Desc: "interrupt the running turn"},
 	{Name: "reset", Aliases: []string{"clear"}, Desc: "fresh conversation in this topic"},
 	{Name: "mode", Args: "ask|auto|full", Desc: "how much Claude may do without asking (this topic)"},
@@ -74,9 +74,16 @@ Send any message in General to start a new session (one topic each). Messages in
 }
 
 func (b *Bot) menuCommands() []telegram.BotCommand {
+	alias := map[string]bool{}
+	for _, c := range commandList {
+		for _, a := range c.Aliases {
+			alias[a] = true
+		}
+	}
 	var out []telegram.BotCommand
 	for _, c := range commandList {
-		if !c.Orca || b.cfg.OrcaEnabled {
+		// skip a name that is also an alias (Orca /status): the menu can't pass its argument, and bare /status is /settings
+		if (!c.Orca || b.cfg.OrcaEnabled) && !alias[c.Name] {
 			out = append(out, telegram.BotCommand{Command: c.Name, Description: c.Desc})
 		}
 	}

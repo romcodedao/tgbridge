@@ -148,9 +148,14 @@ func (b *Bot) SetSetting(thread int, what, value string) error {
 		} else {
 			d.Effort = v
 		}
-		return b.st.SetDefaults(d)
+		if err := b.st.SetDefaults(d); err != nil {
+			return err
+		}
+		b.audit.Log(what, map[string]any{"thread": 0, what: value})
+		return nil
 	}
-	if tp, ok := b.st.Topic(thread); !ok || tp.Kind != store.KindEngine {
+	tp, ok := b.st.Topic(thread)
+	if !ok || tp.Kind != store.KindEngine {
 		return ErrNotSession
 	}
 	if b.mgr.Busy(key(thread)) {
@@ -159,7 +164,9 @@ func (b *Bot) SetSetting(thread int, what, value string) error {
 	switch what {
 	case "mode":
 		b.st.UpdateTopic(thread, func(t *store.Topic) { t.Mode = value })
-		b.mgr.Close(key(thread)) // the next message resumes the same conversation with the new mode
+		if b.mode(tp) != value {
+			b.mgr.Close(key(thread)) // the next message resumes the same conversation with the new mode
+		}
 	case "model":
 		b.applyChoice(thread, value, "")
 	default:

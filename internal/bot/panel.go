@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,6 +102,9 @@ func (b *Bot) onSettingsCallback(ctx context.Context, q *telegram.CallbackQuery,
 	}
 	b.tg.AnswerCallbackQuery(ctx, q.ID, "✅ "+f[1]+" "+f[2])
 	if q.Message != nil {
-		b.tg.EditMessageText(ctx, b.chat(), q.Message.MessageID, b.panelText(thread), "HTML", b.panelKeyboard(thread))
+		err := b.tg.EditMessageText(ctx, b.chat(), q.Message.MessageID, b.panelText(thread), "HTML", b.panelKeyboard(thread))
+		if err != nil && !strings.Contains(err.Error(), "message is not modified") { // a no-op press, e.g. default when already default
+			log.Printf("settings panel edit: %v", err)
+		}
 	}
 }
