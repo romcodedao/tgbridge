@@ -24,7 +24,7 @@ type Spec struct {
 	Env      []string
 }
 
-// BuildArgs returns the claude flags tgbridge always uses (verified on Claude Code 2.1.330).
+// BuildArgs returns the claude flags tgbridge always uses (verified on Claude Code 2.1.334).
 func BuildArgs(settingsPath, resumeID, systemPrompt, model, effort string) []string {
 	a := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose",
 		"--thinking-display", "summarized", "--permission-prompt-tool", "mcp__tgbridge__approve",

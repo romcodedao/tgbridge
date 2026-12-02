@@ -44,6 +44,7 @@ Any other `/command` is sent to Claude as a message. Skill commands work. Menu-s
 - `/model` or `/effort` with no argument shows buttons. `default` clears the choice.
 - Prefix a message: `@sonnet:medium fix the build`, `@haiku`, `@:high think harder`, `/new @sonnet ~/src/app task`. In General or `/new` it starts the session on that choice; in a topic it changes the topic, and any text after it is sent.
 - An unknown prefix (`@bob`, `@sonnet:max`) stays in the text. A prefix is refused while Claude is working.
+- In a handoff topic the prefix is not parsed: it goes to the Orca session as text.
 - Changing restarts the topic's Claude and resumes the same conversation. `~/.claude/settings.json` is never changed.
 
 ## Permission modes
