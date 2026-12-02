@@ -111,7 +111,8 @@ func (b *Bot) BridgeStatus() BridgeStatus {
 	return s
 }
 
-var ErrBusy, ErrNotSession, ErrBadValue = errors.New("Claude is still working"), errors.New("not a session topic"), errors.New("invalid value")
+// The texts are shown to the owner as-is (button popups).
+var ErrBusy, ErrNotSession, ErrBadValue = errors.New("Claude is still working"), errors.New("not a session topic"), errors.New("invalid value") //nolint:staticcheck // ST1005: user-facing text, "Claude" is a name
 
 // SetSetting is the one write path for /mode, /model, /effort and the settings panel.
 // key is "mode", "model" or "effort"; thread 0 sets the General default (model/effort only); "default" clears.
