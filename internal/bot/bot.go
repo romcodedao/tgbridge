@@ -45,6 +45,7 @@ type Deps struct {
 	Handoff     HandoffAPI
 	BotUsername string
 	SelfBin     string // path of the tgbridge binary, for the engine's --mcp-config
+	Version     string
 }
 
 type Bot struct {
@@ -57,6 +58,9 @@ type Bot struct {
 	hand  HandoffAPI
 	user  string
 	self  string
+
+	version string
+	started time.Time
 
 	settingsPath string
 
@@ -80,7 +84,7 @@ type album struct {
 }
 
 func New(d Deps) *Bot {
-	b := &Bot{cfg: d.Cfg, tg: d.TG, mgr: d.Mgr, st: d.Store, audit: d.Audit, orca: d.Orca, hand: d.Handoff, user: d.BotUsername, self: d.SelfBin,
+	b := &Bot{cfg: d.Cfg, tg: d.TG, mgr: d.Mgr, st: d.Store, audit: d.Audit, orca: d.Orca, hand: d.Handoff, user: d.BotUsername, self: d.SelfBin, version: d.Version, started: time.Now(),
 		turns: map[int]*turnState{}, waits: map[string]chan string{}, allowTools: map[int]map[string]bool{}, compacting: map[int]int{}, rollWait: map[int]string{}, albums: map[string]album{}, nextDraft: time.Now().Unix() * 1000}
 	b.settingsPath = b.writeSettings()
 	return b

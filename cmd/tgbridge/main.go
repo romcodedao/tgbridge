@@ -369,7 +369,7 @@ func serve() error {
 		return err
 	}
 	mgr := engine.NewManager(engine.ManagerConfig{MaxLive: cfg.Engine.MaxLive, IdleTimeout: cfg.Engine.IdleTimeout}, engine.Start)
-	deps := bot.Deps{Cfg: cfg, TG: tg, Mgr: mgr, Store: st, Audit: store.Audit(cfg.StateDir), BotUsername: me.Username, SelfBin: self()}
+	deps := bot.Deps{Cfg: cfg, TG: tg, Mgr: mgr, Store: st, Audit: store.Audit(cfg.StateDir), BotUsername: me.Username, SelfBin: self(), Version: ver()}
 	oc := orcaFor(cfg)
 	if oc != nil {
 		deps.Orca = oc // set only when enabled: a nil *orca.CLI in the interface would look enabled to the bot

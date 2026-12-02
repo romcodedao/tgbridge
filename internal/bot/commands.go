@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -32,6 +33,7 @@ var commandList = []botCommand{
 	{Name: "mode", Args: "ask|auto|full", Desc: "how much Claude may do without asking (this topic)"},
 	{Name: "model", Args: "opus|sonnet|haiku", Desc: "model for this topic (in General: the default for all topics)"},
 	{Name: "effort", Args: "low|medium|high", Desc: "thinking effort for this topic (in General: the default for all topics)"},
+	{Name: "settings", Aliases: []string{"status"}, Desc: "this topic's settings and bridge status, with buttons"},
 	{Name: "compact", Desc: "shrink this conversation's context"},
 	{Name: "close", Aliases: []string{"exit"}, Desc: "end this session"},
 	{Name: "handoff", Args: "off", Desc: "stop forwarding a handed-off Orca session", Orca: true},
@@ -72,9 +74,16 @@ Send any message in General to start a new session (one topic each). Messages in
 }
 
 func (b *Bot) menuCommands() []telegram.BotCommand {
+	alias := map[string]bool{}
+	for _, c := range commandList {
+		for _, a := range c.Aliases {
+			alias[a] = true
+		}
+	}
 	var out []telegram.BotCommand
 	for _, c := range commandList {
-		if !c.Orca || b.cfg.OrcaEnabled {
+		// skip a name that is also an alias (Orca /status): the menu can't pass its argument, and bare /status is /settings
+		if (!c.Orca || b.cfg.OrcaEnabled) && !alias[c.Name] {
 			out = append(out, telegram.BotCommand{Command: c.Name, Description: c.Desc})
 		}
 	}
@@ -86,7 +95,7 @@ const orcaOff = "The Orca integration is off (orca_enabled in config.yaml)."
 // command handles a slash command; false means "not ours, send it to Claude".
 func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string) bool {
 	thread := m.MessageThreadID
-	if (cmd == "/status" || cmd == "/handoff") && b.orca == nil {
+	if (cmd == "/status" && arg != "" || cmd == "/handoff") && b.orca == nil {
 		b.reply(ctx, b.chat(), thread, orcaOff)
 		return true
 	}
@@ -113,9 +122,9 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 		b.newSession(ctx, cwd, titleFrom(task), task, nil, model, effort)
 	case "/sessions":
 		b.sessions(ctx, thread)
-	case "/status":
-		if b.orca == nil || arg == "" {
-			b.reply(ctx, b.chat(), thread, "Usage: /status <orca-session-id> (see /sessions)")
+	case "/settings", "/status":
+		if arg == "" || cmd == "/settings" {
+			b.showPanel(ctx, thread)
 			return true
 		}
 		out, err := b.orca.Read(ctx, arg, 10)
@@ -169,32 +178,10 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 	return true
 }
 
-// mode is the topic's permission mode, else the config default.
-func (b *Bot) mode(tp store.Topic) string {
-	if tp.Mode != "" {
-		return tp.Mode
-	}
-	return b.cfg.Engine.PermissionMode
-}
-
-// model is the topic's model, else the store default, else the config default.
-func (b *Bot) model(tp store.Topic) string {
-	if tp.Model != "" {
-		return tp.Model
-	}
-	if m := b.st.Defaults().Model; m != "" {
-		return m
-	}
-	return b.cfg.Model
-}
-
-// effort is the topic's effort, else the store default; empty lets claude choose.
-func (b *Bot) effort(tp store.Topic) string {
-	if tp.Effort != "" {
-		return tp.Effort
-	}
-	return b.st.Defaults().Effort
-}
+// mode, model and effort are the topic's resolved values (see topicsettings.go).
+func (b *Bot) mode(tp store.Topic) string   { return b.modeValue(tp).Value }
+func (b *Bot) model(tp store.Topic) string  { return b.modelValue(tp).Value }
+func (b *Bot) effort(tp store.Topic) string { return b.effortValue(tp).Value }
 
 var modeHelp = map[string]string{
 	"ask":  "ask: read-only tools run freely; anything else asks you here",
@@ -212,13 +199,13 @@ func (b *Bot) setMode(ctx context.Context, thread int, arg string) {
 		b.reply(ctx, b.chat(), thread, "Usage: /mode ask|auto|full\nNow: "+modeHelp[b.mode(tp)])
 		return
 	}
-	if b.mgr.Busy(key(thread)) {
+	if err := b.SetSetting(thread, "mode", arg); errors.Is(err, ErrBusy) {
 		b.reply(ctx, b.chat(), thread, "Claude is still working; send /mode again when this turn finishes.")
 		return
+	} else if err != nil {
+		b.reply(ctx, b.chat(), thread, "/mode: "+err.Error())
+		return
 	}
-	b.st.UpdateTopic(thread, func(t *store.Topic) { t.Mode = arg })
-	b.mgr.Close(key(thread)) // the next message resumes the same conversation with the new mode
-	b.audit.Log("mode", map[string]any{"thread": thread, "mode": arg})
 	b.reply(ctx, b.chat(), thread, "✅ Mode "+modeHelp[arg])
 }
 
@@ -295,11 +282,12 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 	if thread == 0 {
 		fallback := ""
 		if kind == "model" {
-			d.Model, fallback = val, b.cfg.Model
-		} else {
-			d.Effort = val
+			fallback = b.cfg.Model
 		}
-		b.st.SetDefaults(d)
+		if err := b.SetSetting(0, kind, arg); err != nil {
+			b.reply(ctx, b.chat(), 0, cmd+": "+err.Error())
+			return
+		}
 		shown := blank(val)
 		if arg == "default" {
 			shown = "default (" + blank(fallback) + ")"
@@ -311,16 +299,13 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		b.reply(ctx, b.chat(), thread, "Use "+cmd+" inside a session topic or in General.")
 		return
 	}
-	if b.mgr.Busy(key(thread)) {
+	if err := b.SetSetting(thread, kind, arg); errors.Is(err, ErrBusy) {
 		b.reply(ctx, b.chat(), thread, "Claude is still working; send "+cmd+" again when this turn finishes.")
 		return
+	} else if err != nil {
+		b.reply(ctx, b.chat(), thread, cmd+": "+err.Error())
+		return
 	}
-	if kind == "model" {
-		b.applyChoice(thread, arg, "")
-	} else {
-		b.applyChoice(thread, "", arg)
-	}
-	b.audit.Log(kind, map[string]any{"thread": thread, kind: arg})
 	tp, _ = b.st.Topic(thread)
 	msg := "✅ " + label + " " + blank(val)
 	if arg == "default" {
@@ -385,12 +370,7 @@ func (b *Bot) sessions(ctx context.Context, thread int) {
 			continue
 		}
 		n++
-		state := "idle"
-		if b.mgr.Busy(key(tp.ThreadID)) {
-			state = "working"
-		} else if !b.mgr.Live(key(tp.ThreadID)) {
-			state = "asleep"
-		}
+		state := b.runState(tp.ThreadID)
 		if tp.Kind == store.KindHandoff {
 			state = "handed off"
 			if b.hand == nil {
@@ -481,6 +461,9 @@ func (b *Bot) onCallback(ctx context.Context, q *telegram.CallbackQuery) {
 		thread, _ := strconv.Atoi(th)
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "OK")
 		b.setChoice(ctx, thread, map[string]string{"m": "model", "e": "effort"}[kind], v)
+		return
+	case "s":
+		b.onSettingsCallback(ctx, q, rest)
 		return
 	case "x":
 		th, c, _ := strings.Cut(rest, ":")

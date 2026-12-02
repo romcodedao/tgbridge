@@ -985,6 +985,7 @@ Send any message in General to start a new session (one topic each). Messages in
 /mode ask|auto|full — how much Claude may do without asking (this topic)
 /model opus|sonnet|haiku — model for this topic (in General: the default for all topics)
 /effort low|medium|high — thinking effort for this topic (in General: the default for all topics)
+/settings or /status — this topic's settings and bridge status, with buttons
 /compact — shrink this conversation's context
 /close or /exit — end this session
 /whoami — your Telegram user ID`
@@ -1033,8 +1034,11 @@ func TestMenuRegisteredAtStart(t *testing.T) {
 
 func TestMenuWithOrca(t *testing.T) {
 	got := menuNames(t, newHarness(t, func(c *config.Config) { c.OrcaCLI, c.OrcaEnabled = "/o/orca", true }))
-	if got["status"] == "" || got["handoff"] == "" {
-		t.Fatalf("orca commands missing: %v", got)
+	if got["handoff"] == "" || got["settings"] == "" {
+		t.Fatalf("commands missing: %v", got)
+	}
+	if _, ok := got["status"]; ok {
+		t.Fatal("menu lists /status, which can't take its Orca argument from the menu")
 	}
 }
 
@@ -1063,5 +1067,181 @@ func TestCommandListFitsTelegram(t *testing.T) {
 		if d := len([]rune(c.Desc)); d < 1 || d > 256 {
 			t.Errorf("/%s description has %d chars", c.Name, d)
 		}
+	}
+}
+
+func TestSettingsSources(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Model = "sonnet"; c.Engine.PermissionMode = "ask" })
+	h.st.SetDefaults(store.Defaults{Effort: "high"})
+	h.st.PutTopic(store.Topic{ThreadID: 880, Kind: store.KindEngine, Model: "haiku", Cwd: "/w"})
+	h.st.PutTopic(store.Topic{ThreadID: 881, Kind: store.KindEngine})
+	s := h.b.Settings(880)
+	if s.Model != (Value{"haiku", SourceTopic}) || s.Effort != (Value{"high", SourceGeneral}) || s.Mode != (Value{"ask", SourceConfig}) || s.Cwd != "/w" || s.Kind != store.KindEngine {
+		t.Fatalf("%+v", s)
+	}
+	if m := h.b.Settings(881).Model; m != (Value{"sonnet", SourceConfig}) {
+		t.Fatalf("model=%+v", m)
+	}
+	h.b.cfg.Model = ""
+	h.st.SetDefaults(store.Defaults{})
+	if e := h.b.Settings(881).Effort; e != (Value{"", SourceClaude}) {
+		t.Fatalf("effort=%+v", e)
+	}
+	if h.b.Settings(999).Kind != "" {
+		t.Fatal("unknown topic has a kind")
+	}
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine, Closed: true})
+	bs := h.b.BridgeStatus()
+	if bs.OpenSessions != 2 || bs.Orca || bs.Transport != "long polling" || bs.Version != "dev" {
+		t.Fatalf("%+v", bs)
+	}
+}
+
+func TestSetSettingRules(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 890, Kind: store.KindHandoff})
+	h.st.PutTopic(store.Topic{ThreadID: 891, Kind: store.KindEngine})
+	for _, c := range []struct {
+		th       int
+		key, val string
+		want     error
+	}{
+		{0, "mode", "full", ErrNotSession},
+		{5, "model", "gpt", ErrBadValue},
+		{5, "color", "red", ErrBadValue},
+		{999, "effort", "low", ErrNotSession},
+		{890, "model", "opus", ErrNotSession},
+		{891, "mode", "auto", nil},
+		{0, "model", "opus", nil},
+	} {
+		if err := h.b.SetSetting(c.th, c.key, c.val); err != c.want {
+			t.Fatalf("%+v: err=%v", c, err)
+		}
+	}
+	if tp, _ := h.st.Topic(891); tp.Mode != "auto" {
+		t.Fatalf("mode=%q", tp.Mode)
+	}
+	if h.st.Defaults().Model != "opus" {
+		t.Fatal("default model not set")
+	}
+	h.b.SetSetting(0, "model", "default")
+	if h.st.Defaults().Model != "" {
+		t.Fatal("default model not cleared")
+	}
+	h.b.HandleUpdate(bg, msg(892, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(892); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("892") })
+	h.b.HandleUpdate(bg, msg(892, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("892") })
+	if err := h.b.SetSetting(892, "mode", "full"); err != ErrBusy {
+		t.Fatalf("err=%v", err)
+	}
+	if tp, _ := h.st.Topic(892); tp.Mode != "" {
+		t.Fatalf("mode changed while busy: %s", tp.Mode)
+	}
+}
+
+func TestSettingsPanelTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 880, Kind: store.KindEngine, Title: "a<b", Model: "haiku"})
+	h.b.HandleUpdate(bg, msg(880, owner, "/settings"))
+	eventually(t, func() bool { return h.tg.textContains("s:880:mode:full") })
+	for _, s := range []string{"Model: haiku (topic)", "a&lt;b", "long polling", "✓ haiku"} {
+		if !h.tg.textContains(s) {
+			t.Errorf("missing %q", s)
+		}
+	}
+	for _, s := range []string{h.b.cfg.StateDir, h.b.cfg.DefaultCwd} {
+		if h.tg.textContains(s) {
+			t.Errorf("leaks %q", s)
+		}
+	}
+}
+
+func TestSettingsPanelGeneral(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/settings"))
+	eventually(t, func() bool { return h.tg.textContains("s:0:model:opus") })
+	if h.tg.textContains("s:0:mode:") {
+		t.Fatal("General has mode buttons")
+	}
+}
+
+func TestStatusNoArgShowsPanel(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/status"))
+	eventually(t, func() bool { return h.tg.textContains("<b>Bridge</b>") })
+	h.b.HandleUpdate(bg, msg(0, owner, "/status abc"))
+	eventually(t, func() bool { return h.tg.textContains(orcaOff) })
+}
+
+func TestSettingsButtonEdits(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner, "s:882:effort:low"))
+	eventually(t, func() bool { return h.tg.textContains("Effort: low (topic)") && len(h.tg.find("editMessageText")) > 0 })
+	if tp, _ := h.st.Topic(882); tp.Effort != "low" {
+		t.Fatalf("effort=%q", tp.Effort)
+	}
+	if len(h.tg.find("sendMessage")) > 0 {
+		t.Fatal("button sent a chat message")
+	}
+}
+
+func TestSettingsButtonBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(883, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(883); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("883") })
+	h.b.HandleUpdate(bg, msg(883, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("883") })
+	h.b.HandleUpdate(bg, cb(owner, "s:883:model:opus"))
+	eventually(t, func() bool { return h.tg.textContains("Claude is still working") })
+	if len(h.tg.find("editMessageText")) > 0 {
+		t.Fatal("panel edited while busy")
+	}
+	if tp, _ := h.st.Topic(883); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}
+
+func TestSettingsButtonNotOwner(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner+1, "s:882:effort:low"))
+	eventually(t, func() bool { return h.tg.textContains("Not allowed.") })
+	if tp, _ := h.st.Topic(882); tp.Effort != "" {
+		t.Fatal("effort changed")
+	}
+}
+
+func TestSettingsButtonBadThread(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, cb(owner, "s:x:model:opus"))
+	eventually(t, func() bool { return len(h.tg.find("answerCallbackQuery")) > 0 })
+	if d := h.st.Defaults(); d.Model != "" {
+		t.Fatalf("bad thread changed the General default: %+v", d)
+	}
+}
+
+func TestSetSettingSameModeKeepsProcess(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(890, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(890); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("890") })
+	if err := h.b.SetSetting(890, "mode", h.b.cfg.Engine.PermissionMode); err != nil || !h.b.mgr.Live("890") {
+		t.Fatalf("same mode: err=%v live=%v", err, h.b.mgr.Live("890"))
+	}
+	if err := h.b.SetSetting(890, "mode", "full"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return !h.b.mgr.Live("890") })
+}
+
+func TestSetSettingGeneralIsAudited(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := h.b.SetSetting(0, "effort", "high"); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := os.ReadFile(filepath.Join(h.b.cfg.StateDir, "audit.log"))
+	if !strings.Contains(string(log), `"effort":"high"`) || !strings.Contains(string(log), `"thread":0`) {
+		t.Fatalf("audit log: %s", log)
 	}
 }
