@@ -755,3 +755,73 @@ func TestSessionsNoCloseHintWhenOrcaOn(t *testing.T) {
 		t.Fatal("close hint shown while handoff works")
 	}
 }
+
+func TestModelCommandRestartsTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(772, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("772") })
+	before, _ := h.st.Topic(772)
+	h.b.HandleUpdate(bg, msg(772, owner, "/model sonnet"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.Model == "sonnet" })
+	if !strings.Contains(strings.Join(h.b.spec(772).Args, " "), "--model sonnet") {
+		t.Fatal("spec lacks --model sonnet")
+	}
+	h.b.HandleUpdate(bg, msg(772, owner, "again"))
+	eventually(t, func() bool { return h.tg.textContains("echo:again") })
+	if after, _ := h.st.Topic(772); after.ClaudeSessionID != before.ClaudeSessionID {
+		t.Fatalf("session changed: %s -> %s", before.ClaudeSessionID, after.ClaudeSessionID)
+	}
+	h.b.HandleUpdate(bg, msg(772, owner, "/model default"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.Model == "" })
+}
+
+func TestEffortInGeneralSetsDefault(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/effort high"))
+	eventually(t, func() bool { return h.st.Defaults().Effort == "high" })
+	h.b.HandleUpdate(bg, msg(0, owner, "start something"))
+	eventually(t, func() bool {
+		for _, tp := range h.st.Topics() {
+			if strings.Contains(strings.Join(h.b.spec(tp.ThreadID).Args, " "), "--effort high") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestModelNoArgShowsButtons(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 773, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(773, owner, "/model"))
+	eventually(t, func() bool { return h.tg.textContains("m:773:haiku") })
+}
+
+func TestModelBadArg(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 775, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(775, owner, "/model gpt"))
+	eventually(t, func() bool { return h.tg.textContains("Usage: /model") })
+	h.b.HandleUpdate(bg, msg(775, owner, "/effort xhigh"))
+	eventually(t, func() bool { return h.tg.textContains("Usage: /effort") })
+}
+
+func TestModelCallback(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 774, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, cb(owner, "e:774:low"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(774); return tp.Effort == "low" })
+}
+
+func TestModelRefusedWhileBusy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(776, owner, "hi"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(776); return tp.ClaudeSessionID != "" && !h.b.mgr.Busy("776") })
+	h.b.HandleUpdate(bg, msg(776, owner, "SLOW work"))
+	eventually(t, func() bool { return h.b.mgr.Busy("776") })
+	h.b.HandleUpdate(bg, msg(776, owner, "/model haiku"))
+	eventually(t, func() bool { return h.tg.textContains("send /model again") })
+	if tp, _ := h.st.Topic(776); tp.Model != "" {
+		t.Fatalf("model changed while busy: %s", tp.Model)
+	}
+}

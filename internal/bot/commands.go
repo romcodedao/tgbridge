@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,8 @@ Send any message in General to start a new session (one topic each). Messages in
 /stop — interrupt the running turn
 /reset or /clear — fresh conversation in this topic
 /mode ask|auto|full — how much Claude may do without asking (this topic)
+/model opus|sonnet|haiku — model for this topic (General: default)
+/effort low|medium|high — thinking effort for this topic (General: default)
 /compact — shrink this conversation's context
 /close or /exit — end this session
 /whoami — your Telegram user ID`
@@ -84,6 +87,10 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 		}
 	case "/mode":
 		b.setMode(ctx, thread, arg)
+	case "/model":
+		b.setChoice(ctx, thread, "model", arg)
+	case "/effort":
+		b.setChoice(ctx, thread, "effort", arg)
 	case "/reset", "/clear":
 		if thread == 0 {
 			b.reply(ctx, b.chat(), 0, "Use /reset inside a session topic.")
@@ -170,6 +177,91 @@ func (b *Bot) setMode(ctx context.Context, thread int, arg string) {
 	b.mgr.Close(key(thread)) // the next message resumes the same conversation with the new mode
 	b.audit.Log("mode", map[string]any{"thread": thread, "mode": arg})
 	b.reply(ctx, b.chat(), thread, "✅ Mode "+modeHelp[arg])
+}
+
+var models, efforts = []string{"opus", "sonnet", "haiku"}, []string{"low", "medium", "high"}
+
+// applyChoice saves a model/effort on an engine topic ("" keeps, "default" clears) and
+// closes the process so the next message resumes the session with it.
+func (b *Bot) applyChoice(thread int, model, effort string) (changed bool) {
+	if tp, ok := b.st.Topic(thread); !ok || tp.Kind != store.KindEngine {
+		return false
+	}
+	set := func(dst *string, v string) {
+		if v == "default" {
+			v = ""
+		} else if v == "" {
+			return
+		}
+		changed = changed || *dst != v
+		*dst = v
+	}
+	b.st.UpdateTopic(thread, func(t *store.Topic) { set(&t.Model, model); set(&t.Effort, effort) })
+	if changed {
+		b.mgr.Close(key(thread))
+	}
+	return changed
+}
+
+// setChoice handles /model and /effort (kind "model" or "effort"): thread 0 sets the default for new sessions.
+func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
+	opts, cmd, short := models, "/model", "m"
+	if kind == "effort" {
+		opts, cmd, short = efforts, "/effort", "e"
+	}
+	tp, ok := b.st.Topic(thread)
+	d := b.st.Defaults()
+	cur, def := b.model(tp), d.Model
+	if kind == "effort" {
+		cur, def = b.effort(tp), d.Effort
+	} else if def == "" {
+		def = b.cfg.Model
+	}
+	label := strings.ToUpper(kind[:1]) + kind[1:]
+	blank := func(v string) string {
+		if v == "" {
+			return "Claude's default"
+		}
+		return esc(v)
+	}
+	if arg != "default" && !slices.Contains(opts, arg) {
+		text := fmt.Sprintf("%s: %s (default: %s)", label, blank(cur), blank(def))
+		if arg != "" {
+			text = "Usage: " + cmd + " " + strings.Join(opts, "|") + "|default\n" + text
+		}
+		var row []telegram.InlineButton
+		for _, v := range append(slices.Clone(opts), "default") {
+			row = append(row, telegram.InlineButton{Text: v, CallbackData: fmt.Sprintf("%s:%d:%s", short, thread, v)})
+		}
+		b.replyHTML(ctx, thread, text, &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{row}})
+		return
+	}
+	shown := blank(strings.TrimPrefix(arg, "default"))
+	if thread == 0 {
+		if kind == "model" {
+			d.Model = strings.TrimPrefix(arg, "default")
+		} else {
+			d.Effort = strings.TrimPrefix(arg, "default")
+		}
+		b.st.SetDefaults(d)
+		b.reply(ctx, b.chat(), 0, "✅ New sessions use "+kind+" "+shown)
+		return
+	}
+	if !ok || tp.Kind != store.KindEngine {
+		b.reply(ctx, b.chat(), thread, "Use "+cmd+" inside a session topic or in General.")
+		return
+	}
+	if b.mgr.Busy(key(thread)) {
+		b.reply(ctx, b.chat(), thread, "Claude is still working; send "+cmd+" again when this turn finishes.")
+		return
+	}
+	if kind == "model" {
+		b.applyChoice(thread, arg, "")
+	} else {
+		b.applyChoice(thread, "", arg)
+	}
+	b.audit.Log(kind, map[string]any{"thread": thread, kind: arg})
+	b.reply(ctx, b.chat(), thread, "✅ "+label+" "+shown+" for this topic")
 }
 
 func expand(p string) string {
@@ -314,6 +406,12 @@ func (b *Bot) onCallback(ctx context.Context, q *telegram.CallbackQuery) {
 		}
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "Handed off")
 		b.replyHTML(ctx, 0, fmt.Sprintf("📲 Handed off: <a href=\"%s\">open topic</a>", b.topicLink(thread)), nil)
+		return
+	case "m", "e":
+		th, v, _ := strings.Cut(rest, ":")
+		thread, _ := strconv.Atoi(th)
+		b.tg.AnswerCallbackQuery(ctx, q.ID, "OK")
+		b.setChoice(ctx, thread, map[string]string{"m": "model", "e": "effort"}[kind], v)
 		return
 	case "x":
 		th, c, _ := strings.Cut(rest, ":")
