@@ -29,12 +29,22 @@
 | `/reset`, `/clear` | Fresh conversation in this topic |
 | `/compact` | Shrink this conversation's context (only when Claude is idle) |
 | `/mode ask\|auto\|full` | How much Claude may do without asking, for this topic |
+| `/model [opus\|sonnet\|haiku\|default]` | Model for this topic (in General: default for new sessions) |
+| `/effort [low\|medium\|high\|default]` | Effort for this topic (in General: default for new sessions) |
 | `/close`, `/exit` | End this session; the topic is renamed 🔒 |
 | `/handoff off` | Orca only: stop forwarding a handed-off Orca session |
 | `/whoami` | Your Telegram user ID |
 | `/help` | This list |
 
-Any other `/command` is sent to Claude as a message. Skill commands work. Menu-style commands that need Claude's interactive screen (`/model`, `/config`) don't.
+Any other `/command` is sent to Claude as a message. Skill commands work. Menu-style commands that need Claude's interactive screen (`/config`) don't.
+
+## Model and effort
+
+- Precedence: the topic's choice, then the General default (`/model` or `/effort` sent in General), then `model` in config.yaml, then Claude's default.
+- `/model` or `/effort` with no argument shows buttons. `default` clears the choice.
+- Prefix a message: `@sonnet:medium fix the build`, `@haiku`, `@:high think harder`, `/new @sonnet ~/src/app task`. In General or `/new` it starts the session on that choice; in a topic it changes the topic, and any text after it is sent.
+- An unknown prefix (`@bob`, `@sonnet:max`) stays in the text. A prefix is refused while Claude is working.
+- Changing restarts the topic's Claude and resumes the same conversation. `~/.claude/settings.json` is never changed.
 
 ## Permission modes
 
