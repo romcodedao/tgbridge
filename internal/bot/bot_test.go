@@ -763,6 +763,7 @@ func TestModelCommandRestartsTopic(t *testing.T) {
 	before, _ := h.st.Topic(772)
 	h.b.HandleUpdate(bg, msg(772, owner, "/model sonnet"))
 	eventually(t, func() bool { tp, _ := h.st.Topic(772); return tp.Model == "sonnet" })
+	eventually(t, func() bool { return !h.b.mgr.Live("772") })
 	if !strings.Contains(strings.Join(h.b.spec(772).Args, " "), "--model sonnet") {
 		t.Fatal("spec lacks --model sonnet")
 	}
@@ -898,4 +899,34 @@ func TestPrefixRefusedWhileBusy(t *testing.T) {
 	if tp, _ := h.st.Topic(778); tp.Model != "" {
 		t.Fatalf("model=%q", tp.Model)
 	}
+}
+
+func TestGeneralChoiceWording(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/model sonnet"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Topics without their own choice now use model sonnet") })
+	h.b.HandleUpdate(bg, msg(0, owner, "/effort"))
+	eventually(t, func() bool { return h.tg.textContains("Effort for topics without their own choice: ") })
+	if h.tg.textContains("(default: ") {
+		t.Fatal("General status repeats the default")
+	}
+}
+
+func TestChoiceNoArgInNonEngineTopic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 777, Kind: store.KindHandoff})
+	h.b.HandleUpdate(bg, msg(777, owner, "/model"))
+	eventually(t, func() bool { return h.tg.textContains("Use /model inside a session topic or in General.") })
+	if h.tg.textContains("m:777:haiku") {
+		t.Fatal("buttons shown in a non-engine topic")
+	}
+}
+
+func TestPrefixConfirmationCapitalised(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 778, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(778, owner, "@:high"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Effort high") })
+	h.b.HandleUpdate(bg, msg(778, owner, "@sonnet:low"))
+	eventually(t, func() bool { return h.tg.textContains("✅ Model sonnet · effort low") })
 }

@@ -22,8 +22,8 @@ Send any message in General to start a new session (one topic each). Messages in
 /stop — interrupt the running turn
 /reset or /clear — fresh conversation in this topic
 /mode ask|auto|full — how much Claude may do without asking (this topic)
-/model opus|sonnet|haiku — model for this topic (General: default)
-/effort low|medium|high — thinking effort for this topic (General: default)
+/model opus|sonnet|haiku — model for this topic (in General: the default for all topics)
+/effort low|medium|high — thinking effort for this topic (in General: the default for all topics)
 /compact — shrink this conversation's context
 /close or /exit — end this session
 /whoami — your Telegram user ID`
@@ -207,7 +207,7 @@ func (b *Bot) applyChoice(thread int, model, effort string) (changed bool) {
 	return changed
 }
 
-// setChoice handles /model and /effort (kind "model" or "effort"): thread 0 sets the default for new sessions.
+// setChoice handles /model and /effort (kind "model" or "effort"): thread 0 sets the default for topics without their own choice.
 func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 	opts, cmd, short := models, "/model", "m"
 	if kind == "effort" {
@@ -226,10 +226,18 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		if v == "" {
 			return "Claude's default"
 		}
-		return esc(v)
+		return v
 	}
+	engine := ok && tp.Kind == store.KindEngine
 	if arg != "default" && !slices.Contains(opts, arg) {
+		if thread != 0 && !engine {
+			b.reply(ctx, b.chat(), thread, "Use "+cmd+" inside a session topic or in General.")
+			return
+		}
 		text := fmt.Sprintf("%s: %s (default: %s)", label, blank(cur), blank(def))
+		if thread == 0 {
+			text = fmt.Sprintf("%s for topics without their own choice: %s", label, blank(def))
+		}
 		if arg != "" {
 			text = "Usage: " + cmd + " " + strings.Join(opts, "|") + "|default\n" + text
 		}
@@ -237,7 +245,7 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		for _, v := range append(slices.Clone(opts), "default") {
 			row = append(row, telegram.InlineButton{Text: v, CallbackData: fmt.Sprintf("%s:%d:%s", short, thread, v)})
 		}
-		b.replyHTML(ctx, thread, text, &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{row}})
+		b.replyHTML(ctx, thread, esc(text), &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{row}})
 		return
 	}
 	val := arg
@@ -256,10 +264,10 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		if arg == "default" {
 			shown = "default (" + blank(fallback) + ")"
 		}
-		b.reply(ctx, b.chat(), 0, "✅ New sessions use "+kind+" "+shown)
+		b.reply(ctx, b.chat(), 0, "✅ Topics without their own choice now use "+kind+" "+shown)
 		return
 	}
-	if !ok || tp.Kind != store.KindEngine {
+	if !engine {
 		b.reply(ctx, b.chat(), thread, "Use "+cmd+" inside a session topic or in General.")
 		return
 	}

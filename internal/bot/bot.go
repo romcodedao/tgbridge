@@ -328,6 +328,7 @@ func (b *Bot) route(ctx context.Context, thread int, text string, att *attachmen
 				return
 			}
 			b.applyChoice(thread, model, effort)
+			b.audit.Log("prefix", map[string]any{"thread": thread, "model": model, "effort": effort})
 			var parts []string
 			if model != "" {
 				parts = append(parts, "Model "+model)
@@ -335,7 +336,11 @@ func (b *Bot) route(ctx context.Context, thread int, text string, att *attachmen
 			if effort != "" {
 				parts = append(parts, "effort "+effort)
 			}
-			b.reply(ctx, b.chat(), thread, "✅ "+strings.Join(parts, " · "))
+			msg := strings.Join(parts, " · ")
+			if model == "" {
+				msg = strings.ToUpper(msg[:1]) + msg[1:]
+			}
+			b.reply(ctx, b.chat(), thread, "✅ "+msg)
 			if rest == "" && att == nil {
 				return
 			}
