@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/romcodedao/tgbridge/internal/config"
 	"github.com/romcodedao/tgbridge/internal/streamjson"
 )
 
@@ -26,15 +25,18 @@ type Spec struct {
 }
 
 // BuildArgs returns the claude flags tgbridge always uses (verified on Claude Code 2.1.330).
-func BuildArgs(c *config.Config, settingsPath, resumeID, systemPrompt string) []string {
+func BuildArgs(settingsPath, resumeID, systemPrompt, model, effort string) []string {
 	a := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose",
 		"--thinking-display", "summarized", "--permission-prompt-tool", "mcp__tgbridge__approve",
 		"--settings", settingsPath, "--disallowedTools", "mcp__tgbridge__telegram_handoff"}
 	if systemPrompt != "" {
 		a = append(a, "--append-system-prompt", systemPrompt)
 	}
-	if c.Model != "" {
-		a = append(a, "--model", c.Model)
+	if model != "" {
+		a = append(a, "--model", model)
+	}
+	if effort != "" {
+		a = append(a, "--effort", effort)
 	}
 	if resumeID != "" {
 		a = append(a, "--resume", resumeID)

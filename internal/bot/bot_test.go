@@ -458,6 +458,27 @@ func TestModeSetsPermissionFlag(t *testing.T) {
 	eventually(t, func() bool { return h.tg.textContains("Usage: /mode") })
 }
 
+func TestSpecModelEffortPrecedence(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Model = "opus" })
+	h.st.PutTopic(store.Topic{ThreadID: 770, Kind: store.KindEngine})
+	h.st.PutTopic(store.Topic{ThreadID: 771, Kind: store.KindEngine})
+	args := func(th int) string { return strings.Join(h.b.spec(th).Args, " ") }
+	if a := args(770); !strings.Contains(a, "--model opus") || strings.Contains(a, "--effort") {
+		t.Fatalf("args=%s", a)
+	}
+	h.st.SetDefaults(store.Defaults{Model: "sonnet", Effort: "low"})
+	if a := args(770); !strings.Contains(a, "--model sonnet --effort low") && !(strings.Contains(a, "--model sonnet") && strings.Contains(a, "--effort low")) {
+		t.Fatalf("args=%s", a)
+	}
+	h.st.UpdateTopic(770, func(t *store.Topic) { t.Model, t.Effort = "haiku", "max" })
+	if a := args(770); !strings.Contains(a, "--model haiku") || !strings.Contains(a, "--effort max") {
+		t.Fatalf("args=%s", a)
+	}
+	if a := args(771); !strings.Contains(a, "--model sonnet") {
+		t.Fatalf("args=%s", a)
+	}
+}
+
 func TestModeDefaultFromConfig(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.Engine.PermissionMode = "auto" })
 	h.st.PutTopic(store.Topic{ThreadID: 763, Kind: store.KindEngine})

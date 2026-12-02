@@ -127,6 +127,25 @@ func (b *Bot) mode(tp store.Topic) string {
 	return b.cfg.Engine.PermissionMode
 }
 
+// model is the topic's model, else the store default, else the config default.
+func (b *Bot) model(tp store.Topic) string {
+	if tp.Model != "" {
+		return tp.Model
+	}
+	if m := b.st.Defaults().Model; m != "" {
+		return m
+	}
+	return b.cfg.Model
+}
+
+// effort is the topic's effort, else the store default; empty lets claude choose.
+func (b *Bot) effort(tp store.Topic) string {
+	if tp.Effort != "" {
+		return tp.Effort
+	}
+	return b.st.Defaults().Effort
+}
+
 var modeHelp = map[string]string{
 	"ask":  "ask: read-only tools run freely; anything else asks you here",
 	"auto": "auto: Claude Code's auto mode decides; only risky actions ask you",

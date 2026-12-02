@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/romcodedao/tgbridge/internal/config"
 	"github.com/romcodedao/tgbridge/internal/streamjson"
 )
 
@@ -200,15 +199,16 @@ func TestManagerStopInterrupts(t *testing.T) {
 }
 
 func TestBuildArgsAndCleanEnv(t *testing.T) {
-	c := config.Defaults()
-	c.Model = "haiku"
-	args := strings.Join(BuildArgs(c, "/s.json", "sid-1", "SYS"), " ")
+	args := strings.Join(BuildArgs("/s.json", "sid-1", "SYS", "haiku", "high"), " ")
 	for _, want := range []string{"-p", "--input-format stream-json", "--output-format stream-json", "--include-partial-messages", "--verbose",
 		"--thinking-display summarized", "--permission-prompt-tool mcp__tgbridge__approve", "--settings /s.json",
-		"--disallowedTools mcp__tgbridge__telegram_handoff", "--append-system-prompt SYS", "--model haiku", "--resume sid-1"} {
+		"--disallowedTools mcp__tgbridge__telegram_handoff", "--append-system-prompt SYS", "--model haiku", "--effort high", "--resume sid-1"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args missing %q: %s", want, args)
 		}
+	}
+	if a := strings.Join(BuildArgs("/s.json", "", "", "", ""), " "); strings.Contains(a, "--model") || strings.Contains(a, "--effort") {
+		t.Fatalf("empty model/effort must pass no flags: %s", a)
 	}
 	env := CleanEnv([]string{"PATH=/bin", "ORCA_TERMINAL_HANDLE=x", "CLAUDE_CODE_SESSION_ID=y", "CLAUDECODE=1", "TGBRIDGE_TOKEN=secret", "HOME=/h"})
 	if !slices.Equal(env, []string{"PATH=/bin", "HOME=/h"}) {

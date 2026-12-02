@@ -60,3 +60,15 @@ func TestAuditAppends(t *testing.T) {
 		t.Fatalf("%s", b)
 	}
 }
+
+func TestDefaultsPersist(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	if err := s.SetDefaults(Defaults{Model: "sonnet", Effort: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := Open(dir)
+	if d := s2.Defaults(); d != (Defaults{Model: "sonnet", Effort: "low"}) {
+		t.Fatalf("defaults=%+v", d)
+	}
+}
