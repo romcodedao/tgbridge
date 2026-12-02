@@ -169,32 +169,10 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 	return true
 }
 
-// mode is the topic's permission mode, else the config default.
-func (b *Bot) mode(tp store.Topic) string {
-	if tp.Mode != "" {
-		return tp.Mode
-	}
-	return b.cfg.Engine.PermissionMode
-}
-
-// model is the topic's model, else the store default, else the config default.
-func (b *Bot) model(tp store.Topic) string {
-	if tp.Model != "" {
-		return tp.Model
-	}
-	if m := b.st.Defaults().Model; m != "" {
-		return m
-	}
-	return b.cfg.Model
-}
-
-// effort is the topic's effort, else the store default; empty lets claude choose.
-func (b *Bot) effort(tp store.Topic) string {
-	if tp.Effort != "" {
-		return tp.Effort
-	}
-	return b.st.Defaults().Effort
-}
+// mode, model and effort are the topic's resolved values (see topicsettings.go).
+func (b *Bot) mode(tp store.Topic) string   { return b.modeValue(tp).Value }
+func (b *Bot) model(tp store.Topic) string  { return b.modelValue(tp).Value }
+func (b *Bot) effort(tp store.Topic) string { return b.effortValue(tp).Value }
 
 var modeHelp = map[string]string{
 	"ask":  "ask: read-only tools run freely; anything else asks you here",
@@ -385,12 +363,7 @@ func (b *Bot) sessions(ctx context.Context, thread int) {
 			continue
 		}
 		n++
-		state := "idle"
-		if b.mgr.Busy(key(tp.ThreadID)) {
-			state = "working"
-		} else if !b.mgr.Live(key(tp.ThreadID)) {
-			state = "asleep"
-		}
+		state := b.runState(tp.ThreadID)
 		if tp.Kind == store.KindHandoff {
 			state = "handed off"
 			if b.hand == nil {

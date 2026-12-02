@@ -1065,3 +1065,30 @@ func TestCommandListFitsTelegram(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsSources(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Model = "sonnet"; c.Engine.PermissionMode = "ask" })
+	h.st.SetDefaults(store.Defaults{Effort: "high"})
+	h.st.PutTopic(store.Topic{ThreadID: 880, Kind: store.KindEngine, Model: "haiku", Cwd: "/w"})
+	h.st.PutTopic(store.Topic{ThreadID: 881, Kind: store.KindEngine})
+	s := h.b.Settings(880)
+	if s.Model != (Value{"haiku", SourceTopic}) || s.Effort != (Value{"high", SourceGeneral}) || s.Mode != (Value{"ask", SourceConfig}) || s.Cwd != "/w" || s.Kind != store.KindEngine {
+		t.Fatalf("%+v", s)
+	}
+	if m := h.b.Settings(881).Model; m != (Value{"sonnet", SourceConfig}) {
+		t.Fatalf("model=%+v", m)
+	}
+	h.b.cfg.Model = ""
+	h.st.SetDefaults(store.Defaults{})
+	if e := h.b.Settings(881).Effort; e != (Value{"", SourceClaude}) {
+		t.Fatalf("effort=%+v", e)
+	}
+	if h.b.Settings(999).Kind != "" {
+		t.Fatal("unknown topic has a kind")
+	}
+	h.st.PutTopic(store.Topic{ThreadID: 882, Kind: store.KindEngine, Closed: true})
+	bs := h.b.BridgeStatus()
+	if bs.OpenSessions != 2 || bs.Orca || bs.Transport != "long polling" || bs.Version != "dev" {
+		t.Fatalf("%+v", bs)
+	}
+}
