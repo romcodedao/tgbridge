@@ -236,14 +236,22 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		b.replyHTML(ctx, thread, text, &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{row}})
 		return
 	}
-	shown := blank(strings.TrimPrefix(arg, "default"))
+	val := arg
+	if arg == "default" {
+		val = ""
+	}
 	if thread == 0 {
+		fallback := ""
 		if kind == "model" {
-			d.Model = strings.TrimPrefix(arg, "default")
+			d.Model, fallback = val, b.cfg.Model
 		} else {
-			d.Effort = strings.TrimPrefix(arg, "default")
+			d.Effort = val
 		}
 		b.st.SetDefaults(d)
+		shown := blank(val)
+		if arg == "default" {
+			shown = "default (" + blank(fallback) + ")"
+		}
 		b.reply(ctx, b.chat(), 0, "✅ New sessions use "+kind+" "+shown)
 		return
 	}
@@ -261,7 +269,16 @@ func (b *Bot) setChoice(ctx context.Context, thread int, kind, arg string) {
 		b.applyChoice(thread, "", arg)
 	}
 	b.audit.Log(kind, map[string]any{"thread": thread, kind: arg})
-	b.reply(ctx, b.chat(), thread, "✅ "+label+" "+shown+" for this topic")
+	tp, _ = b.st.Topic(thread)
+	msg := "✅ " + label + " " + blank(val)
+	if arg == "default" {
+		now := b.model(tp)
+		if kind == "effort" {
+			now = b.effort(tp)
+		}
+		msg = "✅ " + label + " back to default (" + blank(now) + ")"
+	}
+	b.reply(ctx, b.chat(), thread, msg+" for this topic")
 }
 
 func expand(p string) string {

@@ -795,6 +795,9 @@ func TestModelNoArgShowsButtons(t *testing.T) {
 	h.st.PutTopic(store.Topic{ThreadID: 773, Kind: store.KindEngine})
 	h.b.HandleUpdate(bg, msg(773, owner, "/model"))
 	eventually(t, func() bool { return h.tg.textContains("m:773:haiku") })
+	if !h.tg.textContains("Model: ") || !h.tg.textContains("(default: ") {
+		t.Fatal("status text missing")
+	}
 }
 
 func TestModelBadArg(t *testing.T) {
@@ -824,4 +827,12 @@ func TestModelRefusedWhileBusy(t *testing.T) {
 	if tp, _ := h.st.Topic(776); tp.Model != "" {
 		t.Fatalf("model changed while busy: %s", tp.Model)
 	}
+}
+
+func TestModelDefaultNamesFallback(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.SetDefaults(store.Defaults{Model: "sonnet"})
+	h.st.PutTopic(store.Topic{ThreadID: 777, Kind: store.KindEngine, Model: "haiku"})
+	h.b.HandleUpdate(bg, msg(777, owner, "/model default"))
+	eventually(t, func() bool { return h.tg.textContains("default (sonnet)") })
 }
