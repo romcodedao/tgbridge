@@ -836,3 +836,55 @@ func TestModelDefaultNamesFallback(t *testing.T) {
 	h.b.HandleUpdate(bg, msg(777, owner, "/model default"))
 	eventually(t, func() bool { return h.tg.textContains("default (sonnet)") })
 }
+
+func TestPrefixInGeneralStartsOnModel(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "@sonnet:low hi"))
+	eventually(t, func() bool { return h.tg.textContains("echo:hi") })
+	tp := h.st.Topics()
+	if len(tp) != 1 || tp[0].Model != "sonnet" || tp[0].Effort != "low" {
+		t.Fatalf("topics=%+v", tp)
+	}
+	if a := strings.Join(h.b.spec(tp[0].ThreadID).Args, " "); !strings.Contains(a, "--model sonnet --effort low") {
+		t.Fatalf("args=%s", a)
+	}
+}
+
+func TestPrefixInTopicApplies(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 775, Kind: store.KindEngine})
+	h.b.HandleUpdate(bg, msg(775, owner, "@haiku"))
+	eventually(t, func() bool { tp, _ := h.st.Topic(775); return tp.Model == "haiku" })
+	eventually(t, func() bool { return h.tg.textContains("✅ Model haiku") })
+	if h.tg.textContains("echo:") {
+		t.Fatal("prefix-only message reached Claude")
+	}
+}
+
+func TestPrefixUnknownLeftInText(t *testing.T) {
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(776, owner, "@bob hi"))
+	eventually(t, func() bool { return h.tg.textContains("echo:@bob hi") })
+}
+
+func TestNewWithPrefix(t *testing.T) {
+	dir := t.TempDir()
+	h := newHarness(t, nil)
+	h.b.HandleUpdate(bg, msg(0, owner, "/new @sonnet "+dir+" task"))
+	eventually(t, func() bool { return h.tg.textContains("echo:task") })
+	tp := h.st.Topics()
+	if len(tp) != 1 || tp[0].Cwd != dir || tp[0].Model != "sonnet" {
+		t.Fatalf("topics=%+v", tp)
+	}
+}
+
+func TestForwardedPrefixNotParsed(t *testing.T) {
+	h := newHarness(t, nil)
+	m := msg(777, owner, "@sonnet hi")
+	m.Message.ForwardOrigin = map[string]any{"type": "user"}
+	h.b.HandleUpdate(bg, m)
+	eventually(t, func() bool { return h.tg.textContains("echo:") })
+	if tp, _ := h.st.Topic(777); tp.Model != "" {
+		t.Fatalf("model=%q", tp.Model)
+	}
+}

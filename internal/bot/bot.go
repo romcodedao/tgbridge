@@ -283,11 +283,19 @@ func (b *Bot) route(ctx context.Context, thread int, text string, att *attachmen
 		thread = b.albumThread(att.group, 0)
 	}
 	if thread == 0 {
+		model, effort, rest, ok := parsePrefix(text)
+		if ok {
+			text = rest
+			if text == "" && att == nil {
+				b.reply(ctx, b.chat(), 0, "Add a message after the prefix to start a session.")
+				return
+			}
+		}
 		title := titleFrom(text)
 		if text == "" && att != nil {
 			title = titleFrom(att.name)
 		}
-		th := b.newSession(ctx, b.cfg.DefaultCwd, title, text, att)
+		th := b.newSession(ctx, b.cfg.DefaultCwd, title, text, att, model, effort)
 		if th != 0 && att != nil && att.group != "" {
 			b.albumThread(att.group, th)
 		}
@@ -314,6 +322,25 @@ func (b *Bot) route(ctx context.Context, thread int, text string, att *attachmen
 			b.reply(ctx, b.chat(), thread, note)
 		}
 	default:
+		if model, effort, rest, ok := parsePrefix(text); ok {
+			if b.mgr.Busy(key(thread)) {
+				b.reply(ctx, b.chat(), thread, "Claude is still working; resend when this turn finishes.")
+				return
+			}
+			b.applyChoice(thread, model, effort)
+			var parts []string
+			if model != "" {
+				parts = append(parts, "Model "+model)
+			}
+			if effort != "" {
+				parts = append(parts, "effort "+effort)
+			}
+			b.reply(ctx, b.chat(), thread, "✅ "+strings.Join(parts, " · "))
+			if rest == "" && att == nil {
+				return
+			}
+			text = rest
+		}
 		if text, ok := b.withAttachment(ctx, thread, text, att); ok {
 			b.submit(ctx, thread, text)
 		}
@@ -341,13 +368,13 @@ func (b *Bot) albumThread(group string, thread int) int {
 }
 
 // newSession opens a topic for a new session and returns its thread (0 if the topic could not be created).
-func (b *Bot) newSession(ctx context.Context, cwd, title, text string, att *attachment) int {
+func (b *Bot) newSession(ctx context.Context, cwd, title, text string, att *attachment, model, effort string) int {
 	thread, err := b.tg.CreateForumTopic(ctx, b.chat(), "💬 "+title)
 	if err != nil {
 		b.reply(ctx, b.chat(), 0, "Could not create a topic: "+err.Error())
 		return 0
 	}
-	b.st.PutTopic(store.Topic{ThreadID: thread, Kind: store.KindEngine, Cwd: cwd, Title: title, LastActive: time.Now()})
+	b.st.PutTopic(store.Topic{ThreadID: thread, Kind: store.KindEngine, Cwd: cwd, Title: title, Model: model, Effort: effort, LastActive: time.Now()})
 	if text, ok := b.withAttachment(ctx, thread, text, att); ok {
 		b.submit(ctx, thread, text)
 	}

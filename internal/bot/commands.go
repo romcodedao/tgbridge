@@ -57,6 +57,10 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 	case "/start", "/help":
 		b.replyHTML(ctx, thread, b.helpText(), nil)
 	case "/new":
+		model, effort, rest, ok := parsePrefix(arg)
+		if ok {
+			arg = rest
+		}
 		cwd, task := b.cfg.DefaultCwd, arg
 		if first, rest, _ := strings.Cut(arg, " "); first != "" {
 			if st, err := os.Stat(expand(first)); err == nil && st.IsDir() {
@@ -67,7 +71,7 @@ func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string)
 			b.reply(ctx, b.chat(), thread, "Usage: /new [path] <task>")
 			return true
 		}
-		b.newSession(ctx, cwd, titleFrom(task), task, nil)
+		b.newSession(ctx, cwd, titleFrom(task), task, nil, model, effort)
 	case "/sessions":
 		b.sessions(ctx, thread)
 	case "/status":
