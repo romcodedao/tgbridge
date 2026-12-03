@@ -28,7 +28,8 @@
 **Secrets of the bridge.**
 - **Token:** read from a mode-600 file and removed from the daemon's environment, so Claude, MCP servers and commands never inherit it. It's never logged.
 - **Socket:** the local unix socket is mode 600.
-- **No open port:** Telegram is reached by outbound long polling.
+- **No open port by default:** Telegram is reached by outbound long polling.
+- **Webhook mode (opt-in):** tgbridge listens on `updates.listen` (localhost by default, plain HTTP, so TLS is terminated by a proxy in front). Every request must carry the secret token, which is compared in constant time; tgbridge refuses to start without a strong one. The secret is read from a mode-600 file or `TGBRIDGE_WEBHOOK_SECRET`, removed from the environment, denied to the Read tool and never logged. Only `POST` to the exact path is accepted, bodies are capped at 1 MiB, and requests time out. The owner check applies to webhook updates exactly as to polled ones.
 
 **Audit.** Every message (length only, not the text) and every approval decision goes to `~/.local/state/tgbridge/audit.log`.
 

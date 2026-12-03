@@ -32,6 +32,9 @@ func (b *Bot) engineSettings() map[string]any {
 		"Read(~/.gnupg/**)", "Read(~/.git-credentials)",
 		"Read(/" + b.cfg.TokenFile + ")", "Read(/" + b.cfg.StateDir + "/**)",
 		"Bash(cat ~/.ssh/*)", "Bash(env)", "Bash(printenv:*)"}
+	if f := b.cfg.Updates.SecretFile; f != "" { // an empty path would deny Read(/), all of /
+		deny = append(deny, "Read(/"+f+")")
+	}
 	allow := []string{"Read", "Grep", "Glob", "LS", "TodoWrite",
 		// not git diff/log/show: --no-index reads any file past the deny rules, --output writes any file
 		"Bash(git status:*)", "Bash(ls:*)", "Bash(pwd)"}

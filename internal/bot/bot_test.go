@@ -286,11 +286,15 @@ func TestEngineSettingsDenySecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`Read(**/.env*)`, `Read(~/.ssh/**)`, `Read(**/*.pem)`, "Read(/" + h.b.cfg.TokenFile + ")",
+	for _, want := range []string{`Read(**/.env*)`, `Read(~/.ssh/**)`, `Read(**/*.pem)`, "Read(/" + h.b.cfg.TokenFile + ")", "Read(/" + h.b.cfg.Updates.SecretFile + ")",
 		`Read(~/.claude/.credentials.json)`, `Read(~/.config/gh/**)`, `Read(~/.aws/**)`, `Read(~/.netrc)`, `Read(~/.kube/**)`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("settings missing %q: %s", want, b)
 		}
+	}
+	h.b.cfg.Updates.SecretFile = ""
+	if b, _ := json.Marshal(h.b.engineSettings()); strings.Contains(string(b), `"Read(/)"`) {
+		t.Fatalf("an empty secret_file must not deny Read(/): %s", b)
 	}
 	if strings.Contains(string(b), `Read(**/*key*)`) {
 		t.Fatal("*key* also blocks files like keyboard.go")
@@ -1094,6 +1098,10 @@ func TestSettingsSources(t *testing.T) {
 	bs := h.b.BridgeStatus()
 	if bs.OpenSessions != 2 || bs.Orca || bs.Transport != "long polling" || bs.Version != "dev" {
 		t.Fatalf("%+v", bs)
+	}
+	h.b.cfg.Updates.Mode = "webhook"
+	if tr := h.b.BridgeStatus().Transport; tr != "webhook" {
+		t.Fatalf("transport=%q", tr)
 	}
 }
 

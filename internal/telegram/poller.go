@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// UpdateSource delivers updates; a webhook receiver can implement it later.
+// UpdateSource delivers updates: Poller (getUpdates) or Webhook.
 type UpdateSource interface {
 	Updates(ctx context.Context) <-chan Update
 }

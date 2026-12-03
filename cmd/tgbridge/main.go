@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -364,6 +365,10 @@ func serve() error {
 	if !me.HasTopicsEnabled {
 		log.Printf("warning: Threaded Mode is off for @%s (BotFather Mini App → Threads Settings); topics will fail", me.Username)
 	}
+	src, err := updateSource(ctx, cfg, tg)
+	if err != nil {
+		return err
+	}
 	st, err := store.Open(cfg.StateDir)
 	if err != nil {
 		return err
@@ -391,10 +396,48 @@ func serve() error {
 	}()
 	go b.Run(ctx)
 	log.Printf("tgbridge %s serving @%s for owner %d", ver(), me.Username, cfg.OwnerID)
-	b.Updates(ctx, telegram.NewPoller(tg, 50))
+	b.Updates(ctx, src)
 	log.Printf("shutting down")
 	mgr.Shutdown()
+	if ctx.Err() == nil { // the source stopped on its own (the webhook server failed): exit non-zero so the service restarts
+		return errors.New("update source stopped")
+	}
 	return nil
+}
+
+// updateSource returns the poller, or in webhook mode the webhook server after registering it.
+// Pending updates are never dropped, so switching modes loses none.
+func updateSource(ctx context.Context, cfg *config.Config, tg *telegram.Client) (telegram.UpdateSource, error) {
+	u := cfg.Updates
+	if u.Mode != "webhook" {
+		if had, err := tg.ClearWebhook(ctx); err != nil {
+			// getUpdates would only fail with 409 Conflict while a webhook is set
+			return nil, fmt.Errorf("polling: checking for a webhook to delete failed: %w", err)
+		} else if had {
+			log.Printf("deleted the bot's webhook (pending updates kept) so polling can receive updates")
+		}
+		return telegram.NewPoller(tg, 50), nil
+	}
+	secret, err := cfg.WebhookSecret()
+	if err != nil {
+		return nil, err
+	}
+	os.Unsetenv("TGBRIDGE_WEBHOOK_SECRET") // never inherited by claude, MCP servers or approved commands
+	ln, err := net.Listen("tcp", u.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("webhook listen: %w", err)
+	}
+	if host, _, _ := net.SplitHostPort(u.Listen); host != "localhost" && !net.ParseIP(host).IsLoopback() {
+		log.Printf("warning: webhook listens on %s beyond this machine over plain HTTP; put a TLS reverse proxy in front", u.Listen)
+	}
+	if u.URL == "" {
+		log.Printf("webhook: updates.url is empty, so tgbridge doesn't call setWebhook; register the webhook with the same secret yourself")
+	} else if err := tg.SetWebhook(ctx, u.URL, secret); err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("setWebhook: %w", err)
+	}
+	log.Printf("webhook: receiving updates on %s%s", ln.Addr(), u.Path)
+	return telegram.NewWebhook(ln, u.Path, secret), nil
 }
 
 // uninstall runs `tgbridge uninstall` and returns the exit code.

@@ -95,6 +95,9 @@ func (b *Bot) Settings(thread int) TopicSettings {
 
 func (b *Bot) BridgeStatus() BridgeStatus {
 	s := BridgeStatus{Version: b.version, Uptime: time.Since(b.started), Transport: "long polling", Orca: b.orca != nil}
+	if b.cfg.Updates.Mode == "webhook" {
+		s.Transport = "webhook"
+	}
 	if s.Version == "" {
 		s.Version = "dev"
 	}
