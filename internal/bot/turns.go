@@ -35,6 +35,9 @@ const carryHeader = "Context carried over from the previous conversation (summar
 
 // submit sends text to thread's engine session, resuming or rolling over as needed.
 func (b *Bot) submit(ctx context.Context, thread int, text string) {
+	if b.handoffTopic(thread) {
+		return
+	}
 	tp, _ := b.st.Topic(thread)
 	if tp.ClaudeSessionID != "" && !b.mgr.Live(key(thread)) && !tp.LastActive.IsZero() && time.Since(tp.LastActive) > b.cfg.Engine.MaxAge {
 		b.rollover(ctx, thread, "♻️ This conversation was quiet for over "+b.cfg.Engine.MaxAge.String()+"; starting fresh with a summary.", func() { b.submit(ctx, thread, text) })
@@ -54,12 +57,25 @@ func (b *Bot) submit(ctx context.Context, thread int, text string) {
 
 // submitInternal runs a turn whose output goes to fn instead of the chat.
 func (b *Bot) submitInternal(ctx context.Context, thread int, text string, fn func(string)) {
+	if b.handoffTopic(thread) {
+		return
+	}
 	b.mu.Lock()
 	ts := b.newTurn(thread)
 	ts.internal = fn
 	b.turns[thread] = ts
 	b.mu.Unlock()
 	b.mgr.Submit(ctx, key(thread), func() engine.Spec { return b.spec(thread) }, text, b.sink(ctx, thread))
+}
+
+// handoffTopic guards every engine start: a handed-off conversation belongs to the Orca terminal,
+// and a second claude process on it would fork or corrupt it.
+func (b *Bot) handoffTopic(thread int) bool {
+	tp, ok := b.st.Topic(thread)
+	if ok && tp.Kind == store.KindHandoff {
+		log.Printf("not starting claude for handoff topic %d", thread)
+	}
+	return ok && tp.Kind == store.KindHandoff
 }
 
 // newTurn must be called with mu held.

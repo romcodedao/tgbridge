@@ -1362,3 +1362,15 @@ func TestCompactNeverRunsOnHandoffTopic(t *testing.T) {
 		t.Fatal("compact started a process for a handed-off session")
 	}
 }
+
+func TestBudgetButtonsNeverRunOnHandoffTopic(t *testing.T) {
+	h, _ := handoffHarness(t)
+	h.b.HandleUpdate(bg, cb(owner, "b:c:30"))
+	h.b.HandleUpdate(bg, cb(owner, "b:r:30"))
+	h.b.requestRollover(bg, 30, "")
+	h.b.submit(bg, 30, "x")
+	time.Sleep(300 * time.Millisecond)
+	if tp, _ := h.st.Topic(30); h.b.mgr.Live("30") || tp.ClaudeSessionID != "worker-sid" {
+		t.Fatalf("a process started or the topic changed: %+v", tp)
+	}
+}

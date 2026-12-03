@@ -2,10 +2,12 @@
 package handoff
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/romcodedao/tgbridge/internal/ipc"
 	"github.com/romcodedao/tgbridge/internal/orca"
@@ -168,29 +172,84 @@ func (m *Manager) OnOrcaSession(ctx context.Context, orcaID string) (int, error)
 	return m.On(ctx, sid, term.Handle, ag.Title)
 }
 
-// claudeSessionFor picks the most recently updated interactive Claude session in cwd (~/.claude/sessions/*.json).
-func (m *Manager) claudeSessionFor(cwd string) string {
+type sessionFile struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Kind      string `json:"kind"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// interactiveSessions reads the running interactive Claude sessions (~/.claude/sessions/<pid>.json).
+func (m *Manager) interactiveSessions() []sessionFile {
 	files, _ := filepath.Glob(filepath.Join(m.d.ClaudeHome, "sessions", "*.json"))
-	best, bestAt := "", int64(-1)
+	var out []sessionFile
 	for _, f := range files {
 		b, err := os.ReadFile(f)
-		if err != nil {
-			continue
+		var s sessionFile
+		if err == nil && json.Unmarshal(b, &s) == nil && s.Kind == "interactive" {
+			out = append(out, s)
 		}
-		var s struct {
-			SessionID string `json:"sessionId"`
-			Cwd       string `json:"cwd"`
-			Kind      string `json:"kind"`
-			UpdatedAt int64  `json:"updatedAt"`
-		}
-		if json.Unmarshal(b, &s) != nil || s.Cwd != cwd || s.Kind != "interactive" {
-			continue
-		}
-		if s.UpdatedAt > bestAt {
+	}
+	return out
+}
+
+// claudeSessionFor picks the most recently updated interactive Claude session in cwd.
+func (m *Manager) claudeSessionFor(cwd string) string {
+	best, bestAt := "", int64(-1)
+	for _, s := range m.interactiveSessions() {
+		if s.Cwd == cwd && s.UpdatedAt > bestAt {
 			best, bestAt = s.SessionID, s.UpdatedAt
 		}
 	}
 	return best
+}
+
+// switched reports whether the handed-off Claude moved from session old to new (/clear, /resume):
+// an interactive session holds new and none holds old any more. A nested `claude -p` started by the
+// worker inherits its terminal handle, but it is not interactive and the worker still holds old.
+func (m *Manager) switched(old, new string) bool {
+	held := false
+	for _, s := range m.interactiveSessions() {
+		if s.SessionID == old {
+			return false
+		}
+		held = held || s.SessionID == new
+	}
+	return held
+}
+
+// startOffset is where to tail a transcript after a switch: 0 for a fresh file begun after the old
+// transcript's last write (/clear), else its current end, so a resumed conversation is never replayed.
+func startOffset(oldPath, newPath string) int64 {
+	fi, err := os.Stat(newPath)
+	if err != nil {
+		return 0 // not written yet: all of it will be new
+	}
+	if old, err := os.Stat(oldPath); err == nil {
+		if ts, ok := firstTimestamp(newPath); ok && ts.After(old.ModTime().Add(-5*time.Second)) {
+			return 0
+		}
+	}
+	return fi.Size()
+}
+
+// firstTimestamp is the earliest "timestamp" among a transcript's first lines.
+func firstTimestamp(path string) (time.Time, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer f.Close()
+	data, _ := io.ReadAll(io.LimitReader(f, 64<<10))
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		var e struct {
+			Timestamp time.Time `json:"timestamp"`
+		}
+		if json.Unmarshal(line, &e) == nil && !e.Timestamp.IsZero() {
+			return e.Timestamp, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // Off ends the handoff of thread; closeTerminal also closes the Orca terminal.
@@ -238,8 +297,14 @@ func (m *Manager) Input(ctx context.Context, thread int, text string) string {
 		return "This handoff has ended."
 	}
 	text = clean(text)
-	if isSlash(text) && strings.Contains(text, "\n") {
-		return "A slash command must be one line; nothing was sent."
+	if strings.TrimSpace(text) == "" {
+		return "Nothing to send."
+	}
+	if isSlash(text) {
+		text = strings.TrimLeftFunc(text, unicode.IsSpace)
+		if strings.Contains(text, "\n") {
+			return "A slash command must be one line; nothing was sent."
+		}
 	}
 	m.mu.Lock()
 	l := m.on[thread]
@@ -277,15 +342,21 @@ func (m *Manager) Interrupt(ctx context.Context, thread int) string {
 	return "⏹ Sent Esc to the Orca terminal."
 }
 
-func isSlash(s string) bool { return strings.HasPrefix(s, "/") }
+func isSlash(s string) bool { return strings.HasPrefix(strings.TrimLeftFunc(s, unicode.IsSpace), "/") }
 
-// clean drops control characters (except newline and tab) so Telegram text can't drive the terminal.
+// clean drops control and invisible characters (except newline and tab) so Telegram text can't drive
+// the terminal or hide what it says: C0, DEL, C1, line/paragraph separators, bidi controls, BOM and
+// invalid UTF-8.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
+		switch {
+		case r == '\n' || r == '\t':
 			return r
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f), r == 0x2028 || r == 0x2029, r >= 0x202a && r <= 0x202e,
+			r >= 0x2066 && r <= 0x2069, r == 0xfeff, r == utf8.RuneError:
+			return -1
 		}
-		return -1
+		return r
 	}, s)
 }
 
@@ -358,10 +429,17 @@ func (m *Manager) topicFor(r ipc.Request, transcript string) (store.Topic, bool)
 		if !strings.HasPrefix(r.Op, "hook.") || r.SessionID == "" {
 			return tp, true
 		}
+		if !m.switched(tp.ClaudeSessionID, r.SessionID) {
+			return store.Topic{}, false // a nested or unrelated session sharing the terminal
+		}
+		if transcript == "" {
+			transcript = m.findTranscript(r.SessionID)
+		}
 		l := m.threadLock(tp.ThreadID) // drain must not write the old file's offset after the switch
 		l.Lock()
+		off := startOffset(tp.TranscriptPath, transcript)
 		tp, ok := m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) {
-			t.ClaudeSessionID, t.TranscriptPath, t.Offset = r.SessionID, transcript, 0
+			t.ClaudeSessionID, t.TranscriptPath, t.Offset = r.SessionID, transcript, off
 		})
 		l.Unlock()
 		return tp, ok

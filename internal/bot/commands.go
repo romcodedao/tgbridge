@@ -453,6 +453,10 @@ func (b *Bot) onCallback(ctx context.Context, q *telegram.CallbackQuery) {
 	case "b":
 		action, th, _ := strings.Cut(rest, ":")
 		thread, _ := strconv.Atoi(th)
+		if b.handoffTopic(thread) {
+			b.tg.AnswerCallbackQuery(ctx, q.ID, "Not available in a handoff topic")
+			return
+		}
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "OK")
 		if action == "c" {
 			go b.compact(context.WithoutCancel(ctx), thread)

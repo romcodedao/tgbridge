@@ -438,17 +438,30 @@ func TestInterruptSendsEsc(t *testing.T) {
 func TestInputStripsControlChars(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne")
-	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:a[2Jbc\td\ne" {
+	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne\u2028\u2029\u202a\u202e\u2066\u2069\ufeff\xff\xfe!")
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:a[2Jbc\td\ne!" {
 		t.Fatalf("sent=%q", s)
+	}
+}
+
+func TestInputSendsNothingWhenEmptyAfterClean(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	if note := e.m.Input(bg, th, "\x1b\ufeff \x07\n"); note == "" {
+		t.Fatal("no note for empty text")
+	}
+	if len(e.or.sentList()) != 0 {
+		t.Fatalf("sent=%q", e.or.sentList())
 	}
 }
 
 func TestInputRefusesMultilineSlash(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	if note := e.m.Input(bg, th, "/compact\nrm -rf x"); !strings.Contains(note, "one line") {
-		t.Fatalf("note=%q", note)
+	for _, in := range []string{"/compact\nrm -rf x", "  /clear\nx", "\ufeff/clear\nx", "\n\t/clear\nx"} {
+		if note := e.m.Input(bg, th, in); !strings.Contains(note, "one line") {
+			t.Fatalf("%q: note=%q", in, note)
+		}
 	}
 	if len(e.or.sentList()) != 0 {
 		t.Fatal("multi-line slash command typed")
@@ -472,14 +485,48 @@ func TestQueuedSlashSentAlone(t *testing.T) {
 	}
 }
 
+// session writes ~/.claude/sessions/<pid>.json as a running Claude does.
+func session(t *testing.T, e *env, pid int, id, kind string) {
+	t.Helper()
+	dir := filepath.Join(e.home, "sessions")
+	os.MkdirAll(dir, 0o700)
+	b, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": id, "kind": kind, "cwd": "/w"})
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const sid2 = "99999999-2222-3333-4444-555555555555"
+
+func assistantLine(text, ts string) string {
+	return `{"type":"assistant","timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"text","text":"` + text + `"}]}}`
+}
+
+// newTranscript writes sid2's transcript; the old one is made older than it.
+func newTranscript(t *testing.T, e *env, firstTS string, lines ...string) string {
+	t.Helper()
+	old := time.Now().Add(-time.Minute)
+	os.Chtimes(e.trans, old, old)
+	p := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl")
+	body := `{"type":"session-owner","sessionId":"` + sid2 + `"}` + "\n" + `{"type":"user","timestamp":"` + firstTS + `","message":{"role":"user","content":"x"}}` + "\n"
+	for _, l := range lines {
+		body += l + "\n"
+	}
+	os.WriteFile(p, []byte(body), 0o600)
+	return p
+}
+
+func stopHook(e *env, id, trans string) {
+	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: id, TerminalHandle: "term_1",
+		Args: json.RawMessage(`{"session_id":"` + id + `","transcript_path":` + strconv.Quote(trans) + `}`)})
+}
+
 func TestHookRebindsAfterClear(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	const sid2 = "99999999-2222-3333-4444-555555555555"
-	trans2 := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl")
-	os.WriteFile(trans2, []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"after clear"}]}}`+"\n"), 0o600)
-	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: sid2, TerminalHandle: "term_1",
-		Args: json.RawMessage(`{"session_id":"` + sid2 + `","transcript_path":` + strconv.Quote(trans2) + `}`)})
+	session(t, e, 100, sid2, "interactive") // the worker's process now holds the new session
+	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, trans2)
 	eventually(t, func() bool {
 		return strings.Contains(e.tg.all(), "after clear") && strings.Contains(e.tg.all(), "turn done")
 	})
@@ -489,6 +536,52 @@ func TestHookRebindsAfterClear(t *testing.T) {
 	}
 	if r := e.m.Handle(bg, ipc.Request{Op: "status", SessionID: sid2}); !strings.Contains(r.Text, "Handed off") {
 		t.Fatalf("status=%+v", r)
+	}
+}
+
+func TestHookAfterResumeDoesNotReplay(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, 100, sid2, "interactive")
+	trans2 := newTranscript(t, e, "2020-01-02T03:04:05.000Z", assistantLine("old reply", "2020-01-02T03:04:06.000Z"))
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "turn done") })
+	if strings.Contains(e.tg.all(), "old reply") {
+		t.Fatal("resumed conversation replayed to Telegram")
+	}
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid2 {
+		t.Fatalf("not rebound: %+v", tp)
+	}
+	appendLine(t, trans2, assistantLine("new reply", time.Now().UTC().Format(time.RFC3339Nano)))
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "new reply") })
+}
+
+func TestNestedSessionDoesNotTakeOver(t *testing.T) {
+	for _, kind := range []string{"", "sdk-cli"} { // no session file, or a non-interactive one
+		t.Run("kind="+kind, func(t *testing.T) {
+			e := setup(t, "")
+			th := handoffOn(t, e)
+			session(t, e, 100, sid, "interactive") // the worker still holds its session
+			if kind != "" {
+				session(t, e, 200, sid2, kind)
+			}
+			trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("child output", time.Now().UTC().Format(time.RFC3339Nano)))
+			start := time.Now()
+			r := e.m.Handle(bg, ipc.Request{Op: "hook.PermissionRequest", SessionID: sid2, TerminalHandle: "term_1",
+				Args: json.RawMessage(`{"session_id":"` + sid2 + `","transcript_path":` + strconv.Quote(trans2) + `,"tool_name":"Bash","tool_input":{"command":"ls"}}`)})
+			took := time.Since(start)
+			stopHook(e, sid2, trans2)
+			time.Sleep(300 * time.Millisecond)
+			if len(r.Output) != 0 || took > 100*time.Millisecond {
+				t.Fatalf("child permission went to Telegram: %+v", r)
+			}
+			if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid || tp.TranscriptPath != e.trans {
+				t.Fatalf("child took over: %+v", tp)
+			}
+			if a := e.tg.all(); strings.Contains(a, "child output") || strings.Contains(a, "turn done") {
+				t.Fatal("child's output or Stop posted")
+			}
+		})
 	}
 }
 
