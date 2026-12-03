@@ -11,7 +11,7 @@ import (
 )
 
 // MaxRichBytes caps one rich message's JSON size. The Bot API page states no limit; this is a
-// conservative guess, checked by the e2e test.
+// conservative guess that real Telegram accepted when it was set.
 const MaxRichBytes = 32000
 
 const (

@@ -46,14 +46,17 @@ func (b *Bot) Ask(ctx context.Context, thread int, title, detail string, timeout
 	}}}
 	msg := telegram.RichMessage{Blocks: []telegram.Block{telegram.Heading(3, "🔐 "+title), telegram.Pre(detail, "json"),
 		telegram.Footer(fmt.Sprintf("expires in %s", timeout.Round(time.Second)))}}
+	// stored before sending: the owner can tap before Telegram's reply reaches us
+	b.st.PutApproval(store.Approval{Nonce: n, ThreadID: thread, Expires: time.Now().Add(timeout)})
 	m, err := b.tg.SendRichMessage(ctx, b.chat(), thread, msg, kb)
 	if err != nil {
 		m, err = b.replyHTML(ctx, thread, "🔐 <b>"+esc(title)+"</b>\n<pre>"+esc(detail)+"</pre>", kb)
 		if err != nil {
+			b.st.TakeApproval(n)
 			return Timeout // the owner never saw it: no answer, not a refusal
 		}
 	}
-	b.st.PutApproval(store.Approval{Nonce: n, ThreadID: thread, MsgID: m.MessageID, Expires: time.Now().Add(timeout)})
+	b.st.SetApprovalMsg(n, m.MessageID)
 	b.audit.Log("approval_asked", map[string]any{"thread": thread, "title": title})
 	select {
 	case d := <-ch:
@@ -99,6 +102,9 @@ func (b *Bot) onApprovalCallback(ctx context.Context, q *telegram.CallbackQuery)
 	}
 	b.audit.Log("approval", map[string]any{"thread": a.ThreadID, "decision": d})
 	b.tg.AnswerCallbackQuery(ctx, q.ID, label)
+	if a.MsgID == 0 && q.Message != nil { // tapped before Ask recorded the message id
+		a.MsgID = q.Message.MessageID
+	}
 	b.markDecided(ctx, a.MsgID, "Permission request", label)
 }
 

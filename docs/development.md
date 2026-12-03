@@ -3,11 +3,10 @@
 ## Tests
 
 ```bash
-make test                                                  # unit tests with the race detector
-TGBRIDGE_E2E_OWNER=<your id> go test -tags e2e ./e2e -v    # real bot, real claude (haiku), Orca if installed
+make test    # unit tests with the race detector
 ```
 
-The unit tests need no Claude, Telegram or Orca. The e2e tests post messages to your bot chat and, if Orca is installed, open (then close) a throwaway Orca terminal. They need `~/.config/tgbridge/token`.
+The tests need no Claude login, Telegram bot, Orca or network: they use fake servers, a fake `claude` and temp home folders.
 
 CI runs `go vet`, `go test -race` and [golangci-lint](https://golangci-lint.run/) (config: `.golangci.yml`) on every PR. To lint locally: `golangci-lint run ./...`.
 

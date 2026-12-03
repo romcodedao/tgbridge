@@ -69,6 +69,7 @@ type Manager struct {
 	ctx   context.Context
 	on    map[int]*live // thread -> live handoff
 	locks map[int]*sync.Mutex
+	wg    sync.WaitGroup // the goroutines Manager starts; tests wait on it before removing their dirs
 }
 
 func New(d Deps) *Manager {
@@ -101,7 +102,7 @@ func (m *Manager) startTail(thread int) {
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.on[thread] = &live{cancel: cancel, started: time.Now()}
-	go m.tail(ctx, thread)
+	m.wg.Go(func() { m.tail(ctx, thread) })
 }
 
 func (m *Manager) findTranscript(sessionID string) string {
@@ -458,7 +459,7 @@ func (m *Manager) flushQueue(ctx context.Context, thread int) {
 	gs := groups(l.queue)
 	l.queue = nil
 	m.mu.Unlock()
-	go func() {
+	m.wg.Go(func() {
 		for i, text := range gs {
 			time.Sleep(500 * time.Millisecond) // let the TUI return to its prompt (after Stop, or after the previous command)
 			if i > 0 {
@@ -482,7 +483,7 @@ func (m *Manager) flushQueue(ctx context.Context, thread int) {
 				return
 			}
 		}
-	}()
+	})
 }
 
 // topicFor finds the open handoff for r: by Claude session id, else by Orca terminal, because /clear
@@ -575,7 +576,7 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 	}
 	switch r.Op {
 	case "hook.Stop":
-		go func() { // the hook returns at once; Claude writes the last lines after it
+		m.wg.Go(func() { // the hook returns at once; Claude writes the last lines after it
 			time.Sleep(m.d.StopSettle)
 			bctx := context.WithoutCancel(ctx)
 			m.drain(bctx, tp.ThreadID)
@@ -584,7 +585,7 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 			}
 			m.post(bctx, tp.ThreadID, telegram.Paragraph("✅ turn done"))
 			m.flushQueue(bctx, tp.ThreadID)
-		}()
+		})
 	case "hook.Notification":
 		msg := p.Message
 		if msg == "" {
