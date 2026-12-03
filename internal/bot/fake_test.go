@@ -33,6 +33,7 @@ type fakeTG struct {
 	msgID   int
 	fail    map[string]bool
 	failSub string
+	onCall  func(method string, body map[string]any) // runs before the reply, outside mu
 }
 
 func (f *fakeTG) handler(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +54,11 @@ func (f *fakeTG) handler(w http.ResponseWriter, r *http.Request) {
 	f.thread++
 	f.msgID++
 	th, id := 100+f.thread, f.msgID
+	onCall := f.onCall
 	f.mu.Unlock()
+	if onCall != nil {
+		onCall(method, body)
+	}
 	if fail {
 		io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: rejected"}`)
 		return

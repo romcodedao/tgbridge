@@ -425,6 +425,33 @@ func TestForwardDelimiterEscaped(t *testing.T) {
 	}
 }
 
+func TestApprovalTappedBeforeSendReturns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.st.PutTopic(store.Topic{ThreadID: 731, Kind: store.KindEngine, ClaudeSessionID: "s-731"})
+	h.tg.mu.Lock()
+	h.tg.onCall = func(method string, body map[string]any) { // the owner taps before Telegram's reply reaches the bot
+		kb, _ := json.Marshal(body["reply_markup"])
+		if i := strings.Index(string(kb), `"a:`); method == "sendRichMessage" && i >= 0 {
+			n := strings.Split(string(kb)[i+1:], ":")[1]
+			h.b.HandleUpdate(bg, cb(owner, "a:"+n+":y"))
+		}
+	}
+	h.tg.mu.Unlock()
+	done := make(chan ipc.Response, 1)
+	go func() { done <- h.b.HandleIPC(bg, approveReq("s-731")) }()
+	select {
+	case r := <-done:
+		if !strings.Contains(r.Text, `"allow"`) {
+			t.Fatalf("resp=%+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tap was lost: still waiting for an answer")
+	}
+	if len(h.st.Approvals()) != 0 {
+		t.Fatal("approval still pending after it was answered")
+	}
+}
+
 func TestApprovalByThreadAfterSessionChange(t *testing.T) {
 	h := newHarness(t, nil)
 	h.st.PutTopic(store.Topic{ThreadID: 760, Kind: store.KindEngine, ClaudeSessionID: "new-id"})

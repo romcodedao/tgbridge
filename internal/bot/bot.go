@@ -188,6 +188,12 @@ func (b *Bot) withAttachment(ctx context.Context, thread int, text string, att *
 
 func (b *Bot) expireOldApprovals(ctx context.Context) {
 	for _, a := range b.st.Approvals() {
+		b.mu.Lock()
+		_, mine := b.waits[a.Nonce] // asked by this process before Run got here: not a leftover
+		b.mu.Unlock()
+		if mine {
+			continue
+		}
 		b.st.TakeApproval(a.Nonce)
 		b.tg.EditMessageRich(ctx, b.chat(), a.MsgID, telegram.RichMessage{Blocks: []telegram.Block{telegram.Paragraph("⌛ Permission request expired (tgbridge restarted).")}}, nil)
 	}

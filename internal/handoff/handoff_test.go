@@ -111,6 +111,7 @@ type env struct {
 	home  string
 	ask   chan string
 	trans string
+	ctx   context.Context // the bridge's lifetime, ended by stop
 	stop  context.CancelFunc
 }
 
@@ -145,8 +146,8 @@ func setup(t *testing.T, stateDir string) *env {
 			}
 		}})
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	e.stop = cancel
+	t.Cleanup(func() { cancel(); e.m.wg.Wait() }) // nothing may write to the temp dirs once they are removed
+	e.ctx, e.stop = ctx, cancel
 	e.m.Start(ctx)
 	return e
 }
@@ -225,7 +226,7 @@ func TestHandoffResumesFromOffset(t *testing.T) {
 	os.Remove(e2.trans)
 	os.Rename(e.trans, e2.trans)
 	e2.st.UpdateTopic(mustTopic(t, e2.st).ThreadID, func(tp *store.Topic) { tp.TranscriptPath = e2.trans })
-	e2.m.Start(context.Background())
+	e2.m.Start(e2.ctx)
 	appendLine(t, e2.trans, `{"type":"assistant","message":{"content":[{"type":"text","text":"second-block"}]}}`)
 	eventually(t, func() bool { return strings.Contains(e2.tg.all(), "second-block") })
 	if strings.Contains(e2.tg.all(), "first-block") {

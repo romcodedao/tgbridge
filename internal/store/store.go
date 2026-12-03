@@ -167,6 +167,17 @@ func (s *Store) PutApproval(a Approval) error {
 	return s.save()
 }
 
+// SetApprovalMsg records the prompt's message id if the approval is still pending.
+func (s *Store) SetApprovalMsg(nonce string, msgID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a, ok := s.st.Approvals[nonce]; ok {
+		a.MsgID = msgID
+		s.st.Approvals[nonce] = a
+		s.save()
+	}
+}
+
 // TakeApproval removes and returns the approval; a nonce can be taken once.
 func (s *Store) TakeApproval(nonce string) (Approval, bool) {
 	s.mu.Lock()
