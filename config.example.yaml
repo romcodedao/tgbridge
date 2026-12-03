@@ -27,3 +27,11 @@ uploads:                  # photos and files you send (Claude reads them from he
   dir: ~/.cache/tgbridge/uploads
   max_age: 168h           # delete uploads older than this (7 days)
   max_total_mb: 500       # then delete the oldest until the total fits
+
+# How updates arrive. Polling needs no public URL. See docs/configuration.md#webhook-mode-optional.
+# updates:
+#   mode: webhook                          # polling (default) | webhook
+#   listen: 127.0.0.1:8443                 # local plain HTTP; put a TLS proxy or relay in front
+#   path: /telegram
+#   url: https://bot.example.com/telegram  # tgbridge calls setWebhook with it; empty = a relay registers it
+#   secret_file: ~/.config/tgbridge/webhook_secret   # chmod 600, 32+ chars; or set TGBRIDGE_WEBHOOK_SECRET

@@ -286,7 +286,7 @@ func TestEngineSettingsDenySecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`Read(**/.env*)`, `Read(~/.ssh/**)`, `Read(**/*.pem)`, "Read(/" + h.b.cfg.TokenFile + ")",
+	for _, want := range []string{`Read(**/.env*)`, `Read(~/.ssh/**)`, `Read(**/*.pem)`, "Read(/" + h.b.cfg.TokenFile + ")", "Read(/" + h.b.cfg.Updates.SecretFile + ")",
 		`Read(~/.claude/.credentials.json)`, `Read(~/.config/gh/**)`, `Read(~/.aws/**)`, `Read(~/.netrc)`, `Read(~/.kube/**)`} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("settings missing %q: %s", want, b)

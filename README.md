@@ -113,7 +113,7 @@ All settings: [docs/configuration.md](docs/configuration.md).
 - **One owner.** Only `owner_id` can use the bot. Groups are left, other accounts are ignored, and messages are rate-limited.
 - **You approve actions.** In `ask` mode, anything beyond reading files asks you with buttons. Each prompt has a single-use nonce and expires.
 - **Secrets stay out of reach.** The Read tool is always denied SSH keys, `.env` files, cloud and Git credentials, and tgbridge's own token and state. The token is removed from the daemon's environment, so Claude never inherits it.
-- **No inbound port.** Telegram is reached by outbound long polling. The local socket is mode 600.
+- **No inbound port by default.** Telegram is reached by outbound long polling; an opt-in [webhook mode](docs/configuration.md#webhook-mode-optional) listens on localhost behind your proxy and checks a secret token. The local socket is mode 600.
 - **Audit log** of every message (length only) and approval decision.
 
 The deny list blocks the Read tool, not every shell command: that's why `ask` mode asks before any other Bash command. Details and limits: [docs/security.md](docs/security.md). To report a vulnerability: [SECURITY.md](SECURITY.md).

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -318,6 +319,65 @@ func TestHandoffRealOrca(t *testing.T) {
 
 	r.b.HandleUpdate(ctx, r.msg(thread, "/handoff off"))
 	waitUntil(t, 30*time.Second, "handoff off", func() bool { tp, _ := r.st.Topic(thread); return tp.Closed })
+	if f := r.px.failures(); len(f) > 0 {
+		t.Fatalf("rejected API calls: %+v", f)
+	}
+}
+
+// TestWebhookRealBot feeds the bot through webhook mode, as Telegram or a relay would POST to it,
+// and checks the replies reach real Telegram like with polling. It never calls setWebhook, which
+// would need a public URL and would take the test bot away from polling.
+func TestWebhookRealBot(t *testing.T) {
+	r := newRig(t)
+	secret := strings.Repeat("e2e-webhook-secret", 2)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go r.b.Updates(ctx, telegram.NewWebhook(ln, "/telegram", secret))
+	url := "http://" + ln.Addr().String() + "/telegram"
+	send := func(sec string, u telegram.Update) int {
+		body, _ := json.Marshal(u)
+		req, _ := http.NewRequest("POST", url, bytes.NewReader(body))
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", sec)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	id := int(time.Now().Unix())
+	whoami := r.msg(0, "/whoami")
+	whoami.UpdateID = id
+	if s := send("wrong-"+secret, whoami); s != 401 {
+		t.Fatalf("wrong secret: status %d", s)
+	}
+	time.Sleep(time.Second)
+	if r.px.has("sendMessage", "(owner)") {
+		t.Fatal("an update with a wrong secret reached the bot")
+	}
+	if s := send(secret, whoami); s != 200 {
+		t.Fatalf("message: status %d", s)
+	}
+	waitUntil(t, 30*time.Second, "the /whoami reply", func() bool { return r.px.has("sendMessage", "(owner)") })
+
+	file := r.msg(0, "")
+	file.UpdateID = id + 1
+	file.Message.Document = &telegram.Document{FileID: "e2e-webhook-file", FileName: "big.bin", FileSize: telegram.MaxDownload + 1}
+	if s := send(secret, file); s != 200 {
+		t.Fatalf("file: status %d", s)
+	}
+	waitUntil(t, 30*time.Second, "the file reply", func() bool { return r.px.has("sendMessage", "too big") })
+
+	cb := telegram.Update{UpdateID: id + 2, CallbackQuery: &telegram.CallbackQuery{ID: "e2e-webhook-cb", From: telegram.User{ID: r.cfg.OwnerID},
+		Data: "x", Message: &telegram.Message{Chat: telegram.Chat{ID: r.cfg.OwnerID, Type: "private"}}}}
+	if s := send(secret, cb); s != 200 {
+		t.Fatalf("callback: status %d", s)
+	}
+	waitUntil(t, 30*time.Second, "the callback answer", func() bool { return r.px.has("answerCallbackQuery", "e2e-webhook-cb") })
 	if f := r.px.failures(); len(f) > 0 {
 		t.Fatalf("rejected API calls: %+v", f)
 	}
