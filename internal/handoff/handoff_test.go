@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -75,6 +76,17 @@ func (o *fakeOrca) Send(_ context.Context, h, text string) error {
 	defer o.mu.Unlock()
 	o.sent = append(o.sent, h+":"+text)
 	return nil
+}
+func (o *fakeOrca) Interrupt(_ context.Context, h string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sent = append(o.sent, h+":ESC")
+	return nil
+}
+func (o *fakeOrca) setIdle(v bool) {
+	o.mu.Lock()
+	o.idle = v
+	o.mu.Unlock()
 }
 func (o *fakeOrca) WaitIdle(context.Context, string, time.Duration) (bool, error) {
 	o.mu.Lock()
@@ -406,5 +418,258 @@ func TestOffRemovesUploads(t *testing.T) {
 	e.m.Handle(bg, ipc.Request{Op: "handoff", SessionID: sid, Args: json.RawMessage(`{"state":"off"}`)})
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("uploads left after handoff off")
+	}
+}
+
+func TestInterruptSendsEsc(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	if note := e.m.Interrupt(bg, th); !strings.Contains(note, "Esc") {
+		t.Fatalf("note=%q", note)
+	}
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:ESC" {
+		t.Fatalf("sent=%v", s)
+	}
+	e.m.Off(bg, th, false)
+	if note := e.m.Interrupt(bg, th); !strings.Contains(note, "ended") {
+		t.Fatalf("after off: %q", note)
+	}
+}
+
+func TestInputStripsControlChars(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne\u2028\u2029\u202a\u202e\u2066\u2069\ufeff\xff\xfe\u200b\u200e\u200f\u061c\u00ad\u2060!")
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:a[2Jbc\td\ne!" {
+		t.Fatalf("sent=%q", s)
+	}
+}
+
+func TestInputSendsNothingWhenEmptyAfterClean(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	if note := e.m.Input(bg, th, "\x1b\ufeff \x07\n"); note == "" {
+		t.Fatal("no note for empty text")
+	}
+	if len(e.or.sentList()) != 0 {
+		t.Fatalf("sent=%q", e.or.sentList())
+	}
+}
+
+func TestInputRefusesMultilineSlash(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	for _, in := range []string{"/compact\nrm -rf x", "  /clear\nx", "\ufeff/clear\nx", "\n\t/clear\nx"} {
+		if note := e.m.Input(bg, th, in); !strings.Contains(note, "one line") {
+			t.Fatalf("%q: note=%q", in, note)
+		}
+	}
+	if len(e.or.sentList()) != 0 {
+		t.Fatal("multi-line slash command typed")
+	}
+}
+
+func TestQueuedSlashSentAlone(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.or.setIdle(false)
+	for _, s := range []string{"hi", "there", "/compact", "yo"} {
+		if note := e.m.Input(bg, th, s); !strings.Contains(note, "queued") {
+			t.Fatalf("%s: %q", s, note)
+		}
+	}
+	e.or.setIdle(true)
+	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: sid, TerminalHandle: "term_1", Args: json.RawMessage(`{}`)})
+	eventually(t, func() bool { return len(e.or.sentList()) == 3 })
+	if s := e.or.sentList(); s[0] != "term_1:hi\n\nthere" || s[1] != "term_1:/compact" || s[2] != "term_1:yo" {
+		t.Fatalf("sent=%q", s)
+	}
+}
+
+// session writes ~/.claude/sessions/<pid>.json as a running Claude does.
+func session(t *testing.T, e *env, pid int, id, kind string) {
+	t.Helper()
+	dir := filepath.Join(e.home, "sessions")
+	os.MkdirAll(dir, 0o700)
+	b, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": id, "kind": kind, "cwd": "/w"})
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const sid2 = "99999999-2222-3333-4444-555555555555"
+
+func assistantLine(text, ts string) string {
+	return `{"type":"assistant","timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"text","text":"` + text + `"}]}}`
+}
+
+// newTranscript writes sid2's transcript; the old one is made older than it.
+func newTranscript(t *testing.T, e *env, firstTS string, lines ...string) string {
+	t.Helper()
+	old := time.Now().Add(-time.Minute)
+	os.Chtimes(e.trans, old, old)
+	p := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl")
+	body := `{"type":"session-owner","sessionId":"` + sid2 + `"}` + "\n" + `{"type":"user","timestamp":"` + firstTS + `","message":{"role":"user","content":"x"}}` + "\n"
+	for _, l := range lines {
+		body += l + "\n"
+	}
+	os.WriteFile(p, []byte(body), 0o600)
+	return p
+}
+
+func stopHook(e *env, id, trans string) {
+	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: id, TerminalHandle: "term_1",
+		Args: json.RawMessage(`{"session_id":"` + id + `","transcript_path":` + strconv.Quote(trans) + `}`)})
+}
+
+func TestHookRebindsAfterClear(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, os.Getpid(), sid2, "interactive") // the worker's process now holds the new session
+	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool {
+		return strings.Contains(e.tg.all(), "after clear") && strings.Contains(e.tg.all(), "turn done")
+	})
+	tp, _ := e.st.Topic(th)
+	if tp.ClaudeSessionID != sid2 || tp.TranscriptPath != trans2 {
+		t.Fatalf("not rebound: %+v", tp)
+	}
+	if r := e.m.Handle(bg, ipc.Request{Op: "status", SessionID: sid2}); !strings.Contains(r.Text, "Handed off") {
+		t.Fatalf("status=%+v", r)
+	}
+}
+
+func TestHookAfterResumeDoesNotReplay(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, os.Getpid(), sid2, "interactive")
+	trans2 := newTranscript(t, e, "2020-01-02T03:04:05.000Z", assistantLine("old reply", "2020-01-02T03:04:06.000Z"))
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "turn done") })
+	if strings.Contains(e.tg.all(), "old reply") {
+		t.Fatal("resumed conversation replayed to Telegram")
+	}
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid2 {
+		t.Fatalf("not rebound: %+v", tp)
+	}
+	appendLine(t, trans2, assistantLine("new reply", time.Now().UTC().Format(time.RFC3339Nano)))
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "new reply") })
+}
+
+func TestNestedSessionDoesNotTakeOver(t *testing.T) {
+	for _, kind := range []string{"", "sdk-cli"} { // no session file, or a non-interactive one
+		t.Run("kind="+kind, func(t *testing.T) {
+			e := setup(t, "")
+			th := handoffOn(t, e)
+			session(t, e, os.Getpid(), sid, "interactive") // the worker still holds its session
+			if kind != "" {
+				session(t, e, os.Getppid(), sid2, kind)
+			}
+			trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("child output", time.Now().UTC().Format(time.RFC3339Nano)))
+			start := time.Now()
+			r := e.m.Handle(bg, ipc.Request{Op: "hook.PermissionRequest", SessionID: sid2, TerminalHandle: "term_1",
+				Args: json.RawMessage(`{"session_id":"` + sid2 + `","transcript_path":` + strconv.Quote(trans2) + `,"tool_name":"Bash","tool_input":{"command":"ls"}}`)})
+			took := time.Since(start)
+			stopHook(e, sid2, trans2)
+			time.Sleep(300 * time.Millisecond)
+			if len(r.Output) != 0 || took > 100*time.Millisecond {
+				t.Fatalf("child permission went to Telegram: %+v", r)
+			}
+			if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid || tp.TranscriptPath != e.trans {
+				t.Fatalf("child took over: %+v", tp)
+			}
+			if a := e.tg.all(); strings.Contains(a, "child output") || strings.Contains(a, "turn done") {
+				t.Fatal("child's output or Stop posted")
+			}
+		})
+	}
+}
+
+func TestMCPOpMatchesTerminalWithoutRebinding(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	r := e.m.Handle(bg, ipc.Request{Op: "handoff", SessionID: "stale-id", TerminalHandle: "term_1", Args: json.RawMessage(`{"state":"on"}`)})
+	if !strings.Contains(r.Text, "Handed off") || strings.Count(e.tg.all(), "createForumTopic") != 1 {
+		t.Fatalf("second topic or error: %+v", r)
+	}
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid {
+		t.Fatalf("MCP op rebound the session: %+v", tp)
+	}
+}
+
+func TestHookOtherTerminalStillNoop(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.m.Handle(bg, ipc.Request{Op: "hook.Notification", SessionID: "other", TerminalHandle: "term_2", Args: json.RawMessage(`{"message":"x"}`)})
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid || strings.Contains(e.tg.all(), "🔔") {
+		t.Fatalf("other terminal matched: %+v", tp)
+	}
+}
+
+func TestHookAfterResumeOfNewerSessionDoesNotReplay(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	old := time.Now().Add(-time.Hour) // the handed-off session went idle an hour ago
+	os.Chtimes(e.trans, old, old)
+	session(t, e, os.Getpid(), sid2, "interactive")
+	eventually(t, func() bool { return !e.m.goneAt(th).IsZero() })
+	halfHour := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
+	p := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl") // session B, started elsewhere after it
+	os.WriteFile(p, []byte(`{"type":"user","timestamp":"`+halfHour+`","message":{"role":"user","content":"x"}}`+"\n"+assistantLine("B history", halfHour)+"\n"), 0o600)
+	appendLine(t, p, assistantLine("B now", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, p)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "B now") && strings.Contains(e.tg.all(), "turn done") })
+	if strings.Contains(e.tg.all(), "B history") {
+		t.Fatal("resumed session's history replayed")
+	}
+}
+
+func deadPID(t *testing.T) int {
+	t.Helper()
+	c := exec.Command("true")
+	if err := c.Run(); err != nil {
+		t.Skip("no true binary")
+	}
+	return c.ProcessState.Pid()
+}
+
+func TestStaleSessionFileDoesNotBlockSwitch(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, deadPID(t), sid, "interactive") // left behind by a crashed process
+	session(t, e, os.Getpid(), sid2, "interactive")
+	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool { tp, _ := e.st.Topic(th); return tp.ClaudeSessionID == sid2 })
+}
+
+func TestUnconfirmedSwitchNotifiesOnce(t *testing.T) {
+	for name, prep := range map[string]func(e *env){
+		"missing dir": func(*env) {},
+		"malformed": func(e *env) {
+			dir := filepath.Join(e.home, "sessions")
+			os.MkdirAll(dir, 0o700)
+			os.WriteFile(filepath.Join(dir, strconv.Itoa(os.Getpid())+".json"), []byte("not json"), 0o600)
+			b, _ := json.Marshal(map[string]any{"sessionId": sid2, "kind": "interactive"})
+			os.WriteFile(filepath.Join(dir, "x.json"), b, 0o600) // not a <pid>.json name
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t, "")
+			th := handoffOn(t, e)
+			prep(e)
+			trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano))
+			stopHook(e, sid2, trans2)
+			stopHook(e, sid2, trans2)
+			eventually(t, func() bool { return strings.Contains(e.tg.all(), "can't follow") })
+			time.Sleep(200 * time.Millisecond)
+			if n := strings.Count(e.tg.all(), "can't follow"); n != 1 {
+				t.Fatalf("notices=%d", n)
+			}
+			if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid {
+				t.Fatalf("switched without confirmation: %+v", tp)
+			}
+		})
 	}
 }

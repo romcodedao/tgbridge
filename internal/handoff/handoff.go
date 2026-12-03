@@ -2,16 +2,23 @@
 package handoff
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/romcodedao/tgbridge/internal/ipc"
 	"github.com/romcodedao/tgbridge/internal/orca"
@@ -26,6 +33,7 @@ type Orca interface {
 	Terminals(ctx context.Context) ([]orca.Terminal, error)
 	Send(ctx context.Context, handle, text string) error
 	WaitIdle(ctx context.Context, handle string, timeout time.Duration) (bool, error)
+	Interrupt(ctx context.Context, handle string) error
 	CloseTerminal(ctx context.Context, handle string) error
 }
 
@@ -50,6 +58,8 @@ type live struct {
 	cancel  context.CancelFunc
 	queue   []string
 	pending bool
+	gone    time.Time // when the tail first saw the topic's session no longer running
+	warned  string    // the session cantFollow last posted about
 }
 
 type Manager struct {
@@ -166,29 +176,144 @@ func (m *Manager) OnOrcaSession(ctx context.Context, orcaID string) (int, error)
 	return m.On(ctx, sid, term.Handle, ag.Title)
 }
 
-// claudeSessionFor picks the most recently updated interactive Claude session in cwd (~/.claude/sessions/*.json).
-func (m *Manager) claudeSessionFor(cwd string) string {
+type sessionFile struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Kind      string `json:"kind"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// liveSessions reads the interactive Claude sessions whose process is alive
+// (~/.claude/sessions/<pid>.json). A file left behind by a crashed process is skipped.
+func (m *Manager) liveSessions() []sessionFile {
 	files, _ := filepath.Glob(filepath.Join(m.d.ClaudeHome, "sessions", "*.json"))
-	best, bestAt := "", int64(-1)
+	var out []sessionFile
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(f), ".json"))
+		if err != nil || pid <= 0 || !alive(pid) {
+			continue
+		}
+		fh, err := os.Open(f)
 		if err != nil {
 			continue
 		}
-		var s struct {
-			SessionID string `json:"sessionId"`
-			Cwd       string `json:"cwd"`
-			Kind      string `json:"kind"`
-			UpdatedAt int64  `json:"updatedAt"`
+		var s sessionFile
+		err = json.NewDecoder(io.LimitReader(fh, 64<<10)).Decode(&s)
+		fh.Close()
+		if err == nil && s.Kind == "interactive" && s.SessionID != "" {
+			out = append(out, s)
 		}
-		if json.Unmarshal(b, &s) != nil || s.Cwd != cwd || s.Kind != "interactive" {
-			continue
-		}
-		if s.UpdatedAt > bestAt {
+	}
+	return out
+}
+
+func alive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// claudeSessionFor picks the most recently updated interactive Claude session in cwd.
+func (m *Manager) claudeSessionFor(cwd string) string {
+	best, bestAt := "", int64(-1)
+	for _, s := range m.liveSessions() {
+		if s.Cwd == cwd && s.UpdatedAt > bestAt {
 			best, bestAt = s.SessionID, s.UpdatedAt
 		}
 	}
 	return best
+}
+
+type switchState int
+
+const (
+	switchUnknown switchState = iota // can't tell: sessions dir missing, format changed, or new id not held
+	switchNo                         // the old session is still running: a nested or unrelated session
+	switchYes                        // the handed-off Claude moved to the new session (/clear, /resume)
+)
+
+// switched reports whether the handed-off Claude moved from session old to new: a live interactive
+// session holds new and none holds old any more. A nested `claude -p` started by the worker inherits
+// its terminal handle, but it is not interactive and the worker still holds old.
+func (m *Manager) switched(old, new string) switchState {
+	held := false
+	for _, s := range m.liveSessions() {
+		if s.SessionID == old {
+			return switchNo
+		}
+		held = held || s.SessionID == new
+	}
+	if held {
+		return switchYes
+	}
+	return switchUnknown
+}
+
+// startOffset is the first line of a transcript timestamped at or after since, else its end:
+// output from before the switch (a resumed conversation's history) is never posted.
+func startOffset(path string, since time.Time) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0 // not written yet: all of it will be new
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	var off int64
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil { // no complete line after since
+			return off
+		}
+		var e struct {
+			Timestamp time.Time `json:"timestamp"`
+		}
+		if json.Unmarshal(line, &e) == nil && !e.Timestamp.IsZero() && !e.Timestamp.Before(since) {
+			return off
+		}
+		off += int64(len(line))
+	}
+}
+
+// watchSession notes when the topic's session stopped running, so a switch found by a later hook
+// starts the new transcript from that moment.
+func (m *Manager) watchSession(thread int) {
+	tp, ok := m.d.Store.Topic(thread)
+	if !ok || tp.Closed {
+		return
+	}
+	held := slices.ContainsFunc(m.liveSessions(), func(s sessionFile) bool { return s.SessionID == tp.ClaudeSessionID })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.on[thread]; l != nil {
+		switch {
+		case held:
+			l.gone = time.Time{}
+		case l.gone.IsZero():
+			l.gone = time.Now()
+		}
+	}
+}
+
+func (m *Manager) goneAt(thread int) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.on[thread]; l != nil {
+		return l.gone
+	}
+	return time.Time{}
+}
+
+// cantFollow tells the topic once per session that its terminal moved to a session tgbridge can't confirm.
+func (m *Manager) cantFollow(ctx context.Context, thread int, sessionID string) {
+	m.mu.Lock()
+	l := m.on[thread]
+	if l == nil || l.warned == sessionID {
+		m.mu.Unlock()
+		return
+	}
+	l.warned = sessionID
+	m.mu.Unlock()
+	log.Printf("handoff topic %d: the terminal runs a Claude session that can't be confirmed as the handed-off one; not following it", thread)
+	m.post(ctx, thread, telegram.Paragraph("⚠️ The Orca terminal moved to another Claude session, and tgbridge can't follow it here: it could not confirm the switch from Claude's session files. Send /handoff off, then hand the session off again from /sessions."))
 }
 
 // Off ends the handoff of thread; closeTerminal also closes the Orca terminal.
@@ -235,6 +360,16 @@ func (m *Manager) Input(ctx context.Context, thread int, text string) string {
 	if !ok || tp.Closed {
 		return "This handoff has ended."
 	}
+	text = clean(text)
+	if strings.TrimSpace(text) == "" {
+		return "Nothing to send."
+	}
+	if isSlash(text) {
+		text = strings.TrimLeftFunc(text, unicode.IsSpace)
+		if strings.Contains(text, "\n") {
+			return "A slash command must be one line; nothing was sent."
+		}
+	}
 	m.mu.Lock()
 	l := m.on[thread]
 	if l == nil {
@@ -259,6 +394,46 @@ func (m *Manager) Input(ctx context.Context, thread int, text string) string {
 	return ""
 }
 
+// Interrupt presses Esc in the handed-off terminal, like at the desk.
+func (m *Manager) Interrupt(ctx context.Context, thread int) string {
+	tp, ok := m.d.Store.Topic(thread)
+	if !ok || tp.Closed {
+		return "This handoff has ended."
+	}
+	if err := m.d.Orca.Interrupt(ctx, tp.TerminalHandle); err != nil {
+		return "Could not interrupt the terminal: " + err.Error()
+	}
+	return "⏹ Sent Esc to the Orca terminal."
+}
+
+func isSlash(s string) bool { return strings.HasPrefix(strings.TrimLeftFunc(s, unicode.IsSpace), "/") }
+
+// clean drops control and invisible characters (except newline and tab) so Telegram text can't drive
+// the terminal or hide what it says: Cc (C0, DEL, C1), Cf (zero-width, bidi, BOM…), line and
+// paragraph separators, and invalid UTF-8.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && (unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) || r == utf8.RuneError) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// groups joins runs of plain messages; each slash command is typed on its own so it stays a command.
+func groups(q []string) []string {
+	var out []string
+	plain := false
+	for _, s := range q {
+		if plain && !isSlash(s) {
+			out[len(out)-1] += "\n\n" + s
+			continue
+		}
+		out, plain = append(out, s), !isSlash(s)
+	}
+	return out
+}
+
 func (m *Manager) flushQueue(ctx context.Context, thread int) {
 	tp, _ := m.d.Store.Topic(thread)
 	m.mu.Lock()
@@ -267,15 +442,77 @@ func (m *Manager) flushQueue(ctx context.Context, thread int) {
 		m.mu.Unlock()
 		return
 	}
-	text := strings.Join(l.queue, "\n\n")
+	gs := groups(l.queue)
 	l.queue = nil
 	m.mu.Unlock()
 	go func() {
-		time.Sleep(500 * time.Millisecond) // let the TUI return to its prompt after Stop
-		if err := m.d.Orca.Send(ctx, tp.TerminalHandle, text); err != nil {
-			m.post(ctx, thread, telegram.Paragraph("Could not type the queued message: "+err.Error()))
+		for i, text := range gs {
+			time.Sleep(500 * time.Millisecond) // let the TUI return to its prompt (after Stop, or after the previous command)
+			if i > 0 {
+				if idle, _ := m.d.Orca.WaitIdle(ctx, tp.TerminalHandle, 5*time.Minute); !idle {
+					m.mu.Lock()
+					if l := m.on[thread]; l != nil {
+						l.queue = append(slices.Clone(gs[i:]), l.queue...)
+					}
+					m.mu.Unlock()
+					return
+				}
+			}
+			m.mu.Lock()
+			active := m.on[thread] == l
+			m.mu.Unlock()
+			if !active {
+				return
+			}
+			if err := m.d.Orca.Send(ctx, tp.TerminalHandle, text); err != nil {
+				m.post(ctx, thread, telegram.Paragraph("Could not type the queued message: "+err.Error()))
+				return
+			}
 		}
 	}()
+}
+
+// topicFor finds the open handoff for r: by Claude session id, else by Orca terminal, because /clear
+// in the terminal starts a new session. Only hooks rebind the topic to the new session: they carry
+// Claude's own session id, while an MCP server's may be stale.
+func (m *Manager) topicFor(ctx context.Context, r ipc.Request, transcript string) (store.Topic, bool) {
+	if tp, ok := m.d.Store.TopicBySession(r.SessionID); ok && tp.Kind == store.KindHandoff {
+		return tp, true
+	}
+	if r.TerminalHandle == "" {
+		return store.Topic{}, false
+	}
+	for _, tp := range m.d.Store.Topics() {
+		if tp.Kind != store.KindHandoff || tp.Closed || tp.TerminalHandle != r.TerminalHandle {
+			continue
+		}
+		if !strings.HasPrefix(r.Op, "hook.") || r.SessionID == "" {
+			return tp, true
+		}
+		switch m.switched(tp.ClaudeSessionID, r.SessionID) {
+		case switchNo:
+			return store.Topic{}, false // a nested or unrelated session sharing the terminal
+		case switchUnknown:
+			m.cantFollow(context.WithoutCancel(ctx), tp.ThreadID, r.SessionID)
+			return store.Topic{}, false
+		}
+		if transcript == "" {
+			transcript = m.findTranscript(r.SessionID)
+		}
+		since := m.goneAt(tp.ThreadID)
+		if since.IsZero() {
+			since = time.Now()
+		}
+		l := m.threadLock(tp.ThreadID) // drain must not write the old file's offset after the switch
+		l.Lock()
+		off := startOffset(transcript, since.Add(-2*time.Second)) // slack: the tail polls about once a second
+		tp, ok := m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) {
+			t.ClaudeSessionID, t.TranscriptPath, t.Offset = r.SessionID, transcript, off
+		})
+		l.Unlock()
+		return tp, ok
+	}
+	return store.Topic{}, false
 }
 
 // Handle serves the handoff/status MCP ops and hook events.
@@ -287,27 +524,27 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		}
 		json.Unmarshal(r.Args, &a)
 		if a.State == "off" {
-			tp, ok := m.d.Store.TopicBySession(r.SessionID)
-			if !ok || tp.Kind != store.KindHandoff {
+			tp, ok := m.topicFor(ctx, r, "")
+			if !ok {
 				return ipc.Response{Text: "This session was not handed off."}
 			}
 			m.Off(ctx, tp.ThreadID, false)
 			return ipc.Response{Text: "Stopped sending this session to Telegram."}
 		}
-		thread, err := m.On(ctx, r.SessionID, r.TerminalHandle, "")
-		if err != nil {
-			return ipc.Response{Error: err.Error()}
+		tp, ok := m.topicFor(ctx, r, "") // the same terminal after /clear keeps its topic
+		thread := tp.ThreadID
+		if !ok {
+			var err error
+			if thread, err = m.On(ctx, r.SessionID, r.TerminalHandle, ""); err != nil {
+				return ipc.Response{Error: err.Error()}
+			}
 		}
 		return ipc.Response{Text: fmt.Sprintf("Handed off to Telegram (topic %s). Keep working; output and permission prompts go to the owner's phone.", m.link(thread))}
 	case "status":
-		if tp, ok := m.d.Store.TopicBySession(r.SessionID); ok && tp.Kind == store.KindHandoff {
+		if tp, ok := m.topicFor(ctx, r, ""); ok {
 			return ipc.Response{Text: "Handed off to Telegram: " + m.link(tp.ThreadID)}
 		}
 		return ipc.Response{Text: "Not handed off."}
-	}
-	tp, ok := m.d.Store.TopicBySession(r.SessionID)
-	if !ok || tp.Kind != store.KindHandoff {
-		return ipc.Response{} // not handed off: hooks are no-ops
 	}
 	var p struct {
 		Message        string          `json:"message"`
@@ -316,6 +553,10 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		TranscriptPath string          `json:"transcript_path"`
 	}
 	json.Unmarshal(r.Args, &p)
+	tp, ok := m.topicFor(ctx, r, p.TranscriptPath)
+	if !ok {
+		return ipc.Response{} // not handed off: hooks are no-ops
+	}
 	if p.TranscriptPath != "" && p.TranscriptPath != tp.TranscriptPath {
 		m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) { t.TranscriptPath = p.TranscriptPath })
 	}

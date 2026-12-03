@@ -87,6 +87,11 @@ func (c *CLI) Send(ctx context.Context, handle, text string) error {
 	return c.json(ctx, 20*time.Second, nil, "terminal", "send", "--terminal", handle, "--text", text, "--enter")
 }
 
+// Interrupt presses Esc in the terminal (raw byte: without --enter Orca writes --text verbatim).
+func (c *CLI) Interrupt(ctx context.Context, handle string) error {
+	return c.json(ctx, 20*time.Second, nil, "terminal", "send", "--terminal", handle, "--text", "\x1b")
+}
+
 // WaitIdle reports whether the agent TUI in the terminal becomes idle within timeout.
 func (c *CLI) WaitIdle(ctx context.Context, handle string, timeout time.Duration) (bool, error) {
 	err := c.json(ctx, timeout+5*time.Second, nil, "terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", strconv.Itoa(int(timeout.Milliseconds())))

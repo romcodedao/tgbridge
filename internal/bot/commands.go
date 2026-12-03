@@ -92,9 +92,31 @@ func (b *Bot) menuCommands() []telegram.BotCommand {
 
 const orcaOff = "The Orca integration is off (orca_enabled in config.yaml)."
 
+// bridgeCommands stay with tgbridge in a handoff topic; the rest belong to the Claude in the terminal.
+var bridgeCommands = map[string]bool{"/whoami": true, "/start": true, "/help": true, "/new": true, "/sessions": true,
+	"/settings": true, "/status": true, "/close": true, "/exit": true, "/handoff": true}
+
+// handoffCommand handles cmd in a handoff topic; false means "type it into the terminal".
+func (b *Bot) handoffCommand(ctx context.Context, thread int, cmd, arg string) bool {
+	switch {
+	case b.hand == nil: // route explains that handoff is unavailable
+		return false
+	case cmd == "/stop":
+		b.reply(ctx, b.chat(), thread, b.hand.Interrupt(ctx, thread))
+	case (cmd == "/model" || cmd == "/effort") && arg == "":
+		b.reply(ctx, b.chat(), thread, "Usage: "+cmd+" <value>. It is typed into the Orca terminal; without a value Claude opens a picker that Telegram can't show.")
+	default:
+		return false
+	}
+	return true
+}
+
 // command handles a slash command; false means "not ours, send it to Claude".
 func (b *Bot) command(ctx context.Context, m *telegram.Message, cmd, arg string) bool {
 	thread := m.MessageThreadID
+	if tp, ok := b.st.Topic(thread); ok && thread != 0 && tp.Kind == store.KindHandoff && !bridgeCommands[cmd] {
+		return b.handoffCommand(ctx, thread, cmd, arg)
+	}
 	if (cmd == "/status" && arg != "" || cmd == "/handoff") && b.orca == nil {
 		b.reply(ctx, b.chat(), thread, orcaOff)
 		return true
@@ -431,6 +453,10 @@ func (b *Bot) onCallback(ctx context.Context, q *telegram.CallbackQuery) {
 	case "b":
 		action, th, _ := strings.Cut(rest, ":")
 		thread, _ := strconv.Atoi(th)
+		if b.handoffTopic(thread) {
+			b.tg.AnswerCallbackQuery(ctx, q.ID, "Not available in a handoff topic")
+			return
+		}
 		b.tg.AnswerCallbackQuery(ctx, q.ID, "OK")
 		if action == "c" {
 			go b.compact(context.WithoutCancel(ctx), thread)

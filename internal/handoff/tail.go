@@ -27,6 +27,7 @@ func (m *Manager) tail(ctx context.Context, thread int) {
 			return
 		case <-t.C:
 			m.drain(ctx, thread)
+			m.watchSession(thread)
 		}
 	}
 }

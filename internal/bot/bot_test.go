@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -921,7 +922,7 @@ func TestChoiceNoArgInNonEngineTopic(t *testing.T) {
 	h := newHarness(t, nil)
 	h.st.PutTopic(store.Topic{ThreadID: 777, Kind: store.KindHandoff})
 	h.b.HandleUpdate(bg, msg(777, owner, "/model"))
-	eventually(t, func() bool { return h.tg.textContains("Use /model inside a session topic or in General.") })
+	eventually(t, func() bool { return h.tg.textContains("Handoff is not available.") }) // Orca off; with it on, see TestHandoffTopicBareModelShowsUsage
 	if h.tg.textContains("m:777:haiku") {
 		t.Fatal("buttons shown in a non-engine topic")
 	}
@@ -1251,5 +1252,125 @@ func TestSetSettingGeneralIsAudited(t *testing.T) {
 	log, _ := os.ReadFile(filepath.Join(h.b.cfg.StateDir, "audit.log"))
 	if !strings.Contains(string(log), `"effort":"high"`) || !strings.Contains(string(log), `"thread":0`) {
 		t.Fatalf("audit log: %s", log)
+	}
+}
+
+type stubOrca struct{ OrcaAPI }
+
+type recHandoff struct {
+	HandoffAPI
+	mu  sync.Mutex
+	got []string
+}
+
+func (r *recHandoff) Input(_ context.Context, _ int, text string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, "input:"+text)
+	return ""
+}
+
+func (r *recHandoff) Interrupt(context.Context, int) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, "interrupt")
+	return "⏹ Sent Esc"
+}
+
+func (r *recHandoff) Off(context.Context, int, bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, "off")
+	return nil
+}
+
+func (r *recHandoff) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.got)
+}
+
+func handoffHarness(t *testing.T) (*harness, *recHandoff) {
+	h := newHarness(t, func(c *config.Config) { c.OrcaEnabled = true })
+	rh := &recHandoff{}
+	h.b.SetHandoff(rh)
+	h.b.orca = stubOrca{}
+	h.st.PutTopic(store.Topic{ThreadID: 30, Kind: store.KindHandoff, Title: "w", ClaudeSessionID: "worker-sid", TerminalHandle: "term_1", LastActive: time.Now()})
+	return h, rh
+}
+
+func TestHandoffTopicForwardsClaudeCommands(t *testing.T) {
+	h, rh := handoffHarness(t)
+	cmds := []string{"/compact", "/compact keep the API notes", "/clear", "/reset", "/mode ask", "/model opus", "/effort high", "/review 12", "/my-skill"}
+	for _, c := range cmds {
+		h.b.HandleUpdate(bg, msg(30, owner, c))
+	}
+	eventually(t, func() bool { return len(rh.list()) == len(cmds) })
+	for i, c := range cmds {
+		if rh.list()[i] != "input:"+c {
+			t.Fatalf("%d: got %q want %q", i, rh.list()[i], c)
+		}
+	}
+	if tp, _ := h.st.Topic(30); tp.ClaudeSessionID != "worker-sid" || tp.Closed {
+		t.Fatalf("topic changed: %+v", tp)
+	}
+	if h.b.mgr.Live("30") {
+		t.Fatal("a second claude process started for a handed-off session")
+	}
+}
+
+func TestHandoffTopicStopInterrupts(t *testing.T) {
+	h, rh := handoffHarness(t)
+	h.b.HandleUpdate(bg, msg(30, owner, "/stop"))
+	eventually(t, func() bool { return h.tg.textContains("Sent Esc") })
+	if l := rh.list(); len(l) != 1 || l[0] != "interrupt" {
+		t.Fatalf("got %v", l)
+	}
+}
+
+func TestHandoffTopicBareModelShowsUsage(t *testing.T) {
+	h, rh := handoffHarness(t)
+	h.b.HandleUpdate(bg, msg(30, owner, "/model"))
+	h.b.HandleUpdate(bg, msg(30, owner, "/effort"))
+	eventually(t, func() bool { return h.tg.textContains("/model &lt;") || h.tg.textContains("/model <") })
+	eventually(t, func() bool { return h.tg.textContains("/effort <") || h.tg.textContains("/effort &lt;") })
+	if len(rh.list()) != 0 {
+		t.Fatalf("forwarded: %v", rh.list())
+	}
+}
+
+func TestHandoffTopicKeepsBridgeCommands(t *testing.T) {
+	h, rh := handoffHarness(t)
+	h.b.HandleUpdate(bg, msg(30, owner, "/help"))
+	eventually(t, func() bool { return h.tg.textContains("Claude Code from Telegram") })
+	h.b.HandleUpdate(bg, msg(30, owner, "/whoami"))
+	eventually(t, func() bool { return h.tg.textContains("Your user ID") })
+	h.b.HandleUpdate(bg, msg(30, owner, "/close"))
+	eventually(t, func() bool { return h.tg.textContains("End this handoff?") })
+	h.b.HandleUpdate(bg, msg(30, owner, "/handoff off"))
+	eventually(t, func() bool { return len(rh.list()) == 1 })
+	if rh.list()[0] != "off" {
+		t.Fatalf("got %v", rh.list())
+	}
+}
+
+func TestCompactNeverRunsOnHandoffTopic(t *testing.T) {
+	h, _ := handoffHarness(t)
+	h.b.compact(bg, 30)
+	time.Sleep(200 * time.Millisecond)
+	if h.b.mgr.Live("30") {
+		t.Fatal("compact started a process for a handed-off session")
+	}
+}
+
+func TestBudgetButtonsNeverRunOnHandoffTopic(t *testing.T) {
+	h, _ := handoffHarness(t)
+	h.b.HandleUpdate(bg, cb(owner, "b:c:30"))
+	h.b.HandleUpdate(bg, cb(owner, "b:r:30"))
+	h.b.requestRollover(bg, 30, "")
+	h.b.submit(bg, 30, "x")
+	time.Sleep(300 * time.Millisecond)
+	if tp, _ := h.st.Topic(30); h.b.mgr.Live("30") || tp.ClaudeSessionID != "worker-sid" {
+		t.Fatalf("a process started or the topic changed: %+v", tp)
 	}
 }
