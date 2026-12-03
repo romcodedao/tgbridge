@@ -525,7 +525,7 @@ func stopHook(e *env, id, trans string) {
 func TestHookRebindsAfterClear(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	session(t, e, os.Getpid(), sid2, "interactive") // the worker's process now holds the new session
+	switchSession(t, e, th, sid2)
 	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
 	stopHook(e, sid2, trans2)
 	eventually(t, func() bool {
@@ -612,8 +612,7 @@ func TestHookAfterResumeOfNewerSessionDoesNotReplay(t *testing.T) {
 	th := handoffOn(t, e)
 	old := time.Now().Add(-time.Hour) // the handed-off session went idle an hour ago
 	os.Chtimes(e.trans, old, old)
-	session(t, e, os.Getpid(), sid2, "interactive")
-	eventually(t, func() bool { return !e.m.goneAt(th).IsZero() })
+	switchSession(t, e, th, sid2)
 	halfHour := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
 	p := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl") // session B, started elsewhere after it
 	os.WriteFile(p, []byte(`{"type":"user","timestamp":"`+halfHour+`","message":{"role":"user","content":"x"}}`+"\n"+assistantLine("B history", halfHour)+"\n"), 0o600)
@@ -671,5 +670,87 @@ func TestUnconfirmedSwitchNotifiesOnce(t *testing.T) {
 				t.Fatalf("switched without confirmation: %+v", tp)
 			}
 		})
+	}
+}
+
+// switchSession makes the worker's process (this test's pid) hold sid, lets the tail see it running,
+// then moves the process to id, as /clear or /resume do.
+func switchSession(t *testing.T, e *env, thread int, id string) {
+	t.Helper()
+	session(t, e, os.Getpid(), sid, "interactive")
+	eventually(t, func() bool { return !e.m.lastHeld(thread).IsZero() })
+	session(t, e, os.Getpid(), id, "interactive")
+}
+
+func TestReplyAfterClearKeptWhenSwitchNoticedLate(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, os.Getpid(), sid, "interactive")
+	eventually(t, func() bool { return !e.m.lastHeld(th).IsZero() })
+	l := e.m.threadLock(th) // stalls the tail, as a Telegram 429 retry in drain would
+	l.Lock()
+	session(t, e, os.Getpid(), sid2, "interactive")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	trans2 := newTranscript(t, e, now, assistantLine("first reply", now))
+	time.Sleep(2500 * time.Millisecond)
+	l.Unlock()
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "first reply") })
+}
+
+func sdkTranscript(t *testing.T, e *env) string {
+	t.Helper()
+	p := filepath.Join(filepath.Dir(e.trans), "nested.jsonl")
+	os.WriteFile(p, []byte(`{"type":"user","entrypoint":"sdk-cli","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","message":{"role":"user","content":"x"}}`+"\n"), 0o600)
+	return p
+}
+
+func TestNestedRunWithoutClearGetsNoNotice(t *testing.T) {
+	e := setup(t, "") // no sessions folder: the switch can't be confirmed
+	handoffOn(t, e)
+	stopHook(e, "nested-1", sdkTranscript(t, e))
+	stopHook(e, "nested-2", sdkTranscript(t, e))
+	time.Sleep(300 * time.Millisecond)
+	if strings.Contains(e.tg.all(), "can't follow") {
+		t.Fatal("nested claude -p got the terminal-moved notice")
+	}
+}
+
+func TestUnconfirmedNoticeOncePerHandoff(t *testing.T) {
+	e := setup(t, "")
+	handoffOn(t, e)
+	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano))
+	for i := 0; i < 3; i++ { // the post-/clear session and nested runs take turns
+		stopHook(e, sid2, trans2)
+		stopHook(e, fmt.Sprintf("nested-%d", i), "")
+	}
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "can't follow") })
+	time.Sleep(300 * time.Millisecond)
+	if n := strings.Count(e.tg.all(), "can't follow"); n != 1 {
+		t.Fatalf("notices=%d", n)
+	}
+}
+
+func TestInputKeepsJoinersStripsTags(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.m.Input(bg, th, "👨\u200d👩 می\u200cخواهم\U000E0067\U000E007F!")
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:👨\u200d👩 می\u200cخواهم!" {
+		t.Fatalf("sent=%q", s)
+	}
+}
+
+func TestSessionFileWithoutIDIgnored(t *testing.T) {
+	e := setup(t, "")
+	dir := filepath.Join(e.home, "sessions")
+	os.MkdirAll(dir, 0o700)
+	write := func(pid int, v map[string]any) {
+		b, _ := json.Marshal(v)
+		os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), b, 0o600)
+	}
+	write(os.Getpid(), map[string]any{"sessionId": sid, "kind": "interactive", "cwd": "/w", "updatedAt": 1})
+	write(os.Getppid(), map[string]any{"sessionId": "", "kind": "interactive", "cwd": "/w", "updatedAt": 2}) // newer, but no id
+	if got := e.m.claudeSessionFor("/w"); got != sid {
+		t.Fatalf("got %q", got)
 	}
 }
