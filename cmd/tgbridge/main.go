@@ -423,7 +423,7 @@ func updateSource(ctx context.Context, cfg *config.Config, tg *telegram.Client) 
 	if err != nil {
 		return nil, fmt.Errorf("webhook listen: %w", err)
 	}
-	if host, _, _ := net.SplitHostPort(u.Listen); host == "" || !(host == "localhost" || net.ParseIP(host).IsLoopback()) {
+	if host, _, _ := net.SplitHostPort(u.Listen); host != "localhost" && !net.ParseIP(host).IsLoopback() {
 		log.Printf("warning: webhook listens on %s beyond this machine over plain HTTP; put a TLS reverse proxy in front", u.Listen)
 	}
 	if u.URL == "" {
