@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ type Orca interface {
 	Terminals(ctx context.Context) ([]orca.Terminal, error)
 	Send(ctx context.Context, handle, text string) error
 	WaitIdle(ctx context.Context, handle string, timeout time.Duration) (bool, error)
+	Interrupt(ctx context.Context, handle string) error
 	CloseTerminal(ctx context.Context, handle string) error
 }
 
@@ -235,6 +237,10 @@ func (m *Manager) Input(ctx context.Context, thread int, text string) string {
 	if !ok || tp.Closed {
 		return "This handoff has ended."
 	}
+	text = clean(text)
+	if isSlash(text) && strings.Contains(text, "\n") {
+		return "A slash command must be one line; nothing was sent."
+	}
 	m.mu.Lock()
 	l := m.on[thread]
 	if l == nil {
@@ -259,6 +265,44 @@ func (m *Manager) Input(ctx context.Context, thread int, text string) string {
 	return ""
 }
 
+// Interrupt presses Esc in the handed-off terminal, like at the desk.
+func (m *Manager) Interrupt(ctx context.Context, thread int) string {
+	tp, ok := m.d.Store.Topic(thread)
+	if !ok || tp.Closed {
+		return "This handoff has ended."
+	}
+	if err := m.d.Orca.Interrupt(ctx, tp.TerminalHandle); err != nil {
+		return "Could not interrupt the terminal: " + err.Error()
+	}
+	return "⏹ Sent Esc to the Orca terminal."
+}
+
+func isSlash(s string) bool { return strings.HasPrefix(s, "/") }
+
+// clean drops control characters (except newline and tab) so Telegram text can't drive the terminal.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// groups joins runs of plain messages; each slash command is typed on its own so it stays a command.
+func groups(q []string) []string {
+	var out []string
+	plain := false
+	for _, s := range q {
+		if plain && !isSlash(s) {
+			out[len(out)-1] += "\n\n" + s
+			continue
+		}
+		out, plain = append(out, s), !isSlash(s)
+	}
+	return out
+}
+
 func (m *Manager) flushQueue(ctx context.Context, thread int) {
 	tp, _ := m.d.Store.Topic(thread)
 	m.mu.Lock()
@@ -267,15 +311,62 @@ func (m *Manager) flushQueue(ctx context.Context, thread int) {
 		m.mu.Unlock()
 		return
 	}
-	text := strings.Join(l.queue, "\n\n")
+	gs := groups(l.queue)
 	l.queue = nil
 	m.mu.Unlock()
 	go func() {
-		time.Sleep(500 * time.Millisecond) // let the TUI return to its prompt after Stop
-		if err := m.d.Orca.Send(ctx, tp.TerminalHandle, text); err != nil {
-			m.post(ctx, thread, telegram.Paragraph("Could not type the queued message: "+err.Error()))
+		for i, text := range gs {
+			time.Sleep(500 * time.Millisecond) // let the TUI return to its prompt (after Stop, or after the previous command)
+			if i > 0 {
+				if idle, _ := m.d.Orca.WaitIdle(ctx, tp.TerminalHandle, 5*time.Minute); !idle {
+					m.mu.Lock()
+					if l := m.on[thread]; l != nil {
+						l.queue = append(slices.Clone(gs[i:]), l.queue...)
+					}
+					m.mu.Unlock()
+					return
+				}
+			}
+			m.mu.Lock()
+			active := m.on[thread] == l
+			m.mu.Unlock()
+			if !active {
+				return
+			}
+			if err := m.d.Orca.Send(ctx, tp.TerminalHandle, text); err != nil {
+				m.post(ctx, thread, telegram.Paragraph("Could not type the queued message: "+err.Error()))
+				return
+			}
 		}
 	}()
+}
+
+// topicFor finds the open handoff for r: by Claude session id, else by Orca terminal, because /clear
+// in the terminal starts a new session. Only hooks rebind the topic to the new session: they carry
+// Claude's own session id, while an MCP server's may be stale.
+func (m *Manager) topicFor(r ipc.Request, transcript string) (store.Topic, bool) {
+	if tp, ok := m.d.Store.TopicBySession(r.SessionID); ok && tp.Kind == store.KindHandoff {
+		return tp, true
+	}
+	if r.TerminalHandle == "" {
+		return store.Topic{}, false
+	}
+	for _, tp := range m.d.Store.Topics() {
+		if tp.Kind != store.KindHandoff || tp.Closed || tp.TerminalHandle != r.TerminalHandle {
+			continue
+		}
+		if !strings.HasPrefix(r.Op, "hook.") || r.SessionID == "" {
+			return tp, true
+		}
+		l := m.threadLock(tp.ThreadID) // drain must not write the old file's offset after the switch
+		l.Lock()
+		tp, ok := m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) {
+			t.ClaudeSessionID, t.TranscriptPath, t.Offset = r.SessionID, transcript, 0
+		})
+		l.Unlock()
+		return tp, ok
+	}
+	return store.Topic{}, false
 }
 
 // Handle serves the handoff/status MCP ops and hook events.
@@ -287,27 +378,27 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		}
 		json.Unmarshal(r.Args, &a)
 		if a.State == "off" {
-			tp, ok := m.d.Store.TopicBySession(r.SessionID)
-			if !ok || tp.Kind != store.KindHandoff {
+			tp, ok := m.topicFor(r, "")
+			if !ok {
 				return ipc.Response{Text: "This session was not handed off."}
 			}
 			m.Off(ctx, tp.ThreadID, false)
 			return ipc.Response{Text: "Stopped sending this session to Telegram."}
 		}
-		thread, err := m.On(ctx, r.SessionID, r.TerminalHandle, "")
-		if err != nil {
-			return ipc.Response{Error: err.Error()}
+		tp, ok := m.topicFor(r, "") // the same terminal after /clear keeps its topic
+		thread := tp.ThreadID
+		if !ok {
+			var err error
+			if thread, err = m.On(ctx, r.SessionID, r.TerminalHandle, ""); err != nil {
+				return ipc.Response{Error: err.Error()}
+			}
 		}
 		return ipc.Response{Text: fmt.Sprintf("Handed off to Telegram (topic %s). Keep working; output and permission prompts go to the owner's phone.", m.link(thread))}
 	case "status":
-		if tp, ok := m.d.Store.TopicBySession(r.SessionID); ok && tp.Kind == store.KindHandoff {
+		if tp, ok := m.topicFor(r, ""); ok {
 			return ipc.Response{Text: "Handed off to Telegram: " + m.link(tp.ThreadID)}
 		}
 		return ipc.Response{Text: "Not handed off."}
-	}
-	tp, ok := m.d.Store.TopicBySession(r.SessionID)
-	if !ok || tp.Kind != store.KindHandoff {
-		return ipc.Response{} // not handed off: hooks are no-ops
 	}
 	var p struct {
 		Message        string          `json:"message"`
@@ -316,6 +407,10 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		TranscriptPath string          `json:"transcript_path"`
 	}
 	json.Unmarshal(r.Args, &p)
+	tp, ok := m.topicFor(r, p.TranscriptPath)
+	if !ok {
+		return ipc.Response{} // not handed off: hooks are no-ops
+	}
 	if p.TranscriptPath != "" && p.TranscriptPath != tp.TranscriptPath {
 		m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) { t.TranscriptPath = p.TranscriptPath })
 	}

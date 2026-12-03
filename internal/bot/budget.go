@@ -89,6 +89,10 @@ func (b *Bot) rollover(ctx context.Context, thread int, notice string, then func
 
 func (b *Bot) compact(ctx context.Context, thread int) {
 	tp, _ := b.st.Topic(thread)
+	if tp.Kind == store.KindHandoff { // never a second process on the worker's conversation
+		b.reply(ctx, b.chat(), thread, "Send /compact in this topic; it is typed into the Orca terminal.")
+		return
+	}
 	if tp.ClaudeSessionID == "" {
 		b.reply(ctx, b.chat(), thread, "Nothing to compact yet.")
 		return

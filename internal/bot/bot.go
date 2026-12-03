@@ -31,6 +31,7 @@ type OrcaAPI interface {
 type HandoffAPI interface {
 	Handle(ctx context.Context, req ipc.Request) ipc.Response
 	Input(ctx context.Context, thread int, text string) string
+	Interrupt(ctx context.Context, thread int) string
 	Off(ctx context.Context, thread int, closeTerminal bool) error
 	OnOrcaSession(ctx context.Context, orcaSessionID string) (int, error)
 }

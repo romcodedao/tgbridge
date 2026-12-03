@@ -76,6 +76,17 @@ func (o *fakeOrca) Send(_ context.Context, h, text string) error {
 	o.sent = append(o.sent, h+":"+text)
 	return nil
 }
+func (o *fakeOrca) Interrupt(_ context.Context, h string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sent = append(o.sent, h+":ESC")
+	return nil
+}
+func (o *fakeOrca) setIdle(v bool) {
+	o.mu.Lock()
+	o.idle = v
+	o.mu.Unlock()
+}
 func (o *fakeOrca) WaitIdle(context.Context, string, time.Duration) (bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -406,5 +417,98 @@ func TestOffRemovesUploads(t *testing.T) {
 	e.m.Handle(bg, ipc.Request{Op: "handoff", SessionID: sid, Args: json.RawMessage(`{"state":"off"}`)})
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("uploads left after handoff off")
+	}
+}
+
+func TestInterruptSendsEsc(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	if note := e.m.Interrupt(bg, th); !strings.Contains(note, "Esc") {
+		t.Fatalf("note=%q", note)
+	}
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:ESC" {
+		t.Fatalf("sent=%v", s)
+	}
+	e.m.Off(bg, th, false)
+	if note := e.m.Interrupt(bg, th); !strings.Contains(note, "ended") {
+		t.Fatalf("after off: %q", note)
+	}
+}
+
+func TestInputStripsControlChars(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne")
+	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:a[2Jbc\td\ne" {
+		t.Fatalf("sent=%q", s)
+	}
+}
+
+func TestInputRefusesMultilineSlash(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	if note := e.m.Input(bg, th, "/compact\nrm -rf x"); !strings.Contains(note, "one line") {
+		t.Fatalf("note=%q", note)
+	}
+	if len(e.or.sentList()) != 0 {
+		t.Fatal("multi-line slash command typed")
+	}
+}
+
+func TestQueuedSlashSentAlone(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.or.setIdle(false)
+	for _, s := range []string{"hi", "there", "/compact", "yo"} {
+		if note := e.m.Input(bg, th, s); !strings.Contains(note, "queued") {
+			t.Fatalf("%s: %q", s, note)
+		}
+	}
+	e.or.setIdle(true)
+	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: sid, TerminalHandle: "term_1", Args: json.RawMessage(`{}`)})
+	eventually(t, func() bool { return len(e.or.sentList()) == 3 })
+	if s := e.or.sentList(); s[0] != "term_1:hi\n\nthere" || s[1] != "term_1:/compact" || s[2] != "term_1:yo" {
+		t.Fatalf("sent=%q", s)
+	}
+}
+
+func TestHookRebindsAfterClear(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	const sid2 = "99999999-2222-3333-4444-555555555555"
+	trans2 := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl")
+	os.WriteFile(trans2, []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"after clear"}]}}`+"\n"), 0o600)
+	e.m.Handle(bg, ipc.Request{Op: "hook.Stop", SessionID: sid2, TerminalHandle: "term_1",
+		Args: json.RawMessage(`{"session_id":"` + sid2 + `","transcript_path":` + strconv.Quote(trans2) + `}`)})
+	eventually(t, func() bool {
+		return strings.Contains(e.tg.all(), "after clear") && strings.Contains(e.tg.all(), "turn done")
+	})
+	tp, _ := e.st.Topic(th)
+	if tp.ClaudeSessionID != sid2 || tp.TranscriptPath != trans2 {
+		t.Fatalf("not rebound: %+v", tp)
+	}
+	if r := e.m.Handle(bg, ipc.Request{Op: "status", SessionID: sid2}); !strings.Contains(r.Text, "Handed off") {
+		t.Fatalf("status=%+v", r)
+	}
+}
+
+func TestMCPOpMatchesTerminalWithoutRebinding(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	r := e.m.Handle(bg, ipc.Request{Op: "handoff", SessionID: "stale-id", TerminalHandle: "term_1", Args: json.RawMessage(`{"state":"on"}`)})
+	if !strings.Contains(r.Text, "Handed off") || strings.Count(e.tg.all(), "createForumTopic") != 1 {
+		t.Fatalf("second topic or error: %+v", r)
+	}
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid {
+		t.Fatalf("MCP op rebound the session: %+v", tp)
+	}
+}
+
+func TestHookOtherTerminalStillNoop(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	e.m.Handle(bg, ipc.Request{Op: "hook.Notification", SessionID: "other", TerminalHandle: "term_2", Args: json.RawMessage(`{"message":"x"}`)})
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid || strings.Contains(e.tg.all(), "🔔") {
+		t.Fatalf("other terminal matched: %+v", tp)
 	}
 }
