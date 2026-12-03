@@ -111,6 +111,7 @@ type env struct {
 	home  string
 	ask   chan string
 	trans string
+	stop  context.CancelFunc
 }
 
 const sid = "11111111-2222-3333-4444-555555555555"
@@ -145,6 +146,7 @@ func setup(t *testing.T, stateDir string) *env {
 		}})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	e.stop = cancel
 	e.m.Start(ctx)
 	return e
 }
@@ -698,21 +700,40 @@ func TestReplyAfterClearKeptWhenSwitchNoticedLate(t *testing.T) {
 	eventually(t, func() bool { return strings.Contains(e.tg.all(), "first reply") })
 }
 
-func sdkTranscript(t *testing.T, e *env) string {
-	t.Helper()
+func TestNestedRunAfterClearStaysSilent(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	switchSession(t, e, th, sid2) // the worker ran /clear; no hook from sid2 yet
 	p := filepath.Join(filepath.Dir(e.trans), "nested.jsonl")
-	os.WriteFile(p, []byte(`{"type":"user","entrypoint":"sdk-cli","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","message":{"role":"user","content":"x"}}`+"\n"), 0o600)
-	return p
+	now := time.Now().UTC().Format(time.RFC3339Nano) // a nested `claude -p` inherits entrypoint "orca"
+	os.WriteFile(p, []byte(`{"type":"user","entrypoint":"orca","timestamp":"`+now+`","message":{"role":"user","content":"x"}}`+"\n"), 0o600)
+	stopHook(e, "nested-1", p)
+	time.Sleep(300 * time.Millisecond)
+	if a := e.tg.all(); strings.Contains(a, "can't follow") || strings.Contains(a, "turn done") {
+		t.Fatal("nested run posted")
+	}
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid {
+		t.Fatalf("nested run took over: %+v", tp)
+	}
+	stopHook(e, sid2, newTranscript(t, e, now))
+	eventually(t, func() bool { tp, _ := e.st.Topic(th); return tp.ClaudeSessionID == sid2 })
 }
 
-func TestNestedRunWithoutClearGetsNoNotice(t *testing.T) {
-	e := setup(t, "") // no sessions folder: the switch can't be confirmed
-	handoffOn(t, e)
-	stopHook(e, "nested-1", sdkTranscript(t, e))
-	stopHook(e, "nested-2", sdkTranscript(t, e))
-	time.Sleep(300 * time.Millisecond)
-	if strings.Contains(e.tg.all(), "can't follow") {
-		t.Fatal("nested claude -p got the terminal-moved notice")
+func TestClearBeforeFirstPollAfterRestartKeepsFirstTurn(t *testing.T) {
+	dir := t.TempDir()
+	e1 := setup(t, dir)
+	th := handoffOn(t, e1)
+	e1.stop()          // the bridge stops
+	e := setup(t, dir) // and starts again; the worker already ran /clear, so the tail never sees sid running
+	session(t, e, os.Getpid(), sid2, "interactive")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	p := filepath.Join(e.home, "projects", "-w", sid2+".jsonl")
+	os.WriteFile(p, []byte(`{"type":"user","timestamp":"`+now+`","message":{"role":"user","content":"x"}}`+"\n"+assistantLine("first turn", now)+"\n"), 0o600)
+	time.Sleep(1100 * time.Millisecond) // the turn takes a while before its Stop hook
+	stopHook(e, sid2, p)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "first turn") })
+	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid2 {
+		t.Fatalf("not rebound: %+v", tp)
 	}
 }
 

@@ -59,6 +59,7 @@ type live struct {
 	queue   []string
 	pending bool
 	held    time.Time // when the tail last saw the topic's session running
+	started time.Time // when this tail started (handoff on, or bridge start)
 	warned  bool      // cantFollow posted its notice
 }
 
@@ -99,7 +100,7 @@ func (m *Manager) startTail(thread int) {
 		l.cancel()
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	m.on[thread] = &live{cancel: cancel}
+	m.on[thread] = &live{cancel: cancel, started: time.Now()}
 	go m.tail(ctx, thread)
 }
 
@@ -226,17 +227,21 @@ func (m *Manager) claudeSessionFor(cwd string) string {
 type switchState int
 
 const (
-	switchUnknown switchState = iota // can't tell: sessions dir missing, format changed, or new id not held
-	switchNo                         // the old session is still running: a nested or unrelated session
+	switchUnknown switchState = iota // can't tell: no readable live interactive session file at all
+	switchNo                         // the old session still runs, or no interactive session holds the new id: a nested run
 	switchYes                        // the handed-off Claude moved to the new session (/clear, /resume)
 )
 
 // switched reports whether the handed-off Claude moved from session old to new: a live interactive
 // session holds new and none holds old any more. A nested `claude -p` started by the worker inherits
-// its terminal handle, but it is not interactive and the worker still holds old.
+// its terminal handle (and its entrypoint), but no live interactive session file holds its id.
 func (m *Manager) switched(old, new string) switchState {
+	live := m.liveSessions()
+	if len(live) == 0 {
+		return switchUnknown // the sessions folder is missing, unreadable or in a format we don't know
+	}
 	held := false
-	for _, s := range m.liveSessions() {
+	for _, s := range live {
 		if s.SessionID == old {
 			return switchNo
 		}
@@ -245,7 +250,7 @@ func (m *Manager) switched(old, new string) switchState {
 	if held {
 		return switchYes
 	}
-	return switchUnknown
+	return switchNo // a `claude -p` (or other non-interactive run) started from the terminal
 }
 
 // startOffset is the first line of a transcript timestamped at or after since, else its end:
@@ -291,6 +296,15 @@ func (m *Manager) watchSession(thread int) {
 	}
 }
 
+func (m *Manager) tailStart(thread int) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.on[thread]; l != nil {
+		return l.started
+	}
+	return time.Now()
+}
+
 func (m *Manager) lastHeld(thread int) time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -300,31 +314,8 @@ func (m *Manager) lastHeld(thread int) time.Time {
 	return time.Time{}
 }
 
-// entrypoint is the "entrypoint" a transcript's first lines record ("sdk-cli" for `claude -p`).
-func entrypoint(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	data, _ := io.ReadAll(io.LimitReader(f, 64<<10))
-	for _, line := range strings.Split(string(data), "\n") {
-		var e struct {
-			Entrypoint string `json:"entrypoint"`
-		}
-		if json.Unmarshal([]byte(line), &e) == nil && e.Entrypoint != "" {
-			return e.Entrypoint
-		}
-	}
-	return ""
-}
-
-// cantFollow tells the topic, once per handoff, that its terminal moved to a session tgbridge can't
-// confirm. A nested `claude -p` (its transcript says so) is not a move and stays silent.
-func (m *Manager) cantFollow(ctx context.Context, thread int, transcript string) {
-	if entrypoint(transcript) == "sdk-cli" {
-		return
-	}
+// cantFollow tells the topic, once per handoff, that its terminal moved to a session tgbridge can't confirm.
+func (m *Manager) cantFollow(ctx context.Context, thread int) {
 	m.mu.Lock()
 	l := m.on[thread]
 	if l == nil || l.warned {
@@ -518,12 +509,12 @@ func (m *Manager) topicFor(ctx context.Context, r ipc.Request, transcript string
 		case switchNo:
 			return store.Topic{}, false // a nested or unrelated session sharing the terminal
 		case switchUnknown:
-			m.cantFollow(context.WithoutCancel(ctx), tp.ThreadID, transcript)
+			m.cantFollow(context.WithoutCancel(ctx), tp.ThreadID)
 			return store.Topic{}, false
 		}
 		since := m.lastHeld(tp.ThreadID)
-		if since.IsZero() {
-			since = time.Now()
+		if since.IsZero() { // never seen running (restart, or /clear before the first poll): all since the tail started
+			since = m.tailStart(tp.ThreadID)
 		}
 		l := m.threadLock(tp.ThreadID) // drain must not write the old file's offset after the switch
 		l.Lock()
