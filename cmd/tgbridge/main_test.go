@@ -62,6 +62,17 @@ func TestUpdateSourcePollingClearsWebhook(t *testing.T) {
 	}
 }
 
+func TestUpdateSourcePollingFailsWhenWebhookCheckFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		io.WriteString(w, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+	}))
+	t.Cleanup(srv.Close)
+	if _, err := updateSource(context.Background(), config.Defaults(), telegram.New("TOKEN", srv.URL)); err == nil || !strings.Contains(err.Error(), "webhook") {
+		t.Fatalf("want a startup error, got %v", err)
+	}
+}
+
 func TestUpdateSourceWebhookNeedsStrongSecret(t *testing.T) {
 	tg, calls := fakeAPI(t, "")
 	c := config.Defaults()

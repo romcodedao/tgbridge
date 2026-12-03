@@ -55,7 +55,7 @@ Run `tgbridge init` (or `tgbridge whoami`) **before** switching: they read updat
 **1. Create the secret** (on the machine that runs tgbridge):
 
 ```sh
-umask 077 && openssl rand -hex 32 > ~/.config/tgbridge/webhook_secret
+(umask 077 && openssl rand -hex 32 | tr -d '\n' > ~/.config/tgbridge/webhook_secret)
 ```
 
 tgbridge refuses to start in webhook mode unless the secret is 32 to 256 characters of `A-Z a-z 0-9 _ -`.
@@ -83,8 +83,10 @@ bot.example.com {
 ```sh
 curl -sS "https://api.telegram.org/bot<your-bot-token>/setWebhook" \
   --data-urlencode "url=https://relay.example.com/<your-relay-path>" \
-  --data-urlencode "secret_token=$(cat ~/.config/tgbridge/webhook_secret)"
+  --data-urlencode "secret_token@$HOME/.config/tgbridge/webhook_secret"
 ```
+
+`secret_token@file` makes curl read the secret from the file, so it never appears in the command line or the process list (the file must have no trailing newline, as created in step 1).
 
 **How requests are handled.**
 - Only `POST` to exactly `updates.path` is accepted. A missing or wrong secret token gets `401`, a body over 1 MiB gets `413`, and a malformed update gets `400`.

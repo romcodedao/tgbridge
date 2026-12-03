@@ -152,6 +152,25 @@ func TestWebhookRetryWhileInFlightAnswers503(t *testing.T) {
 	}
 }
 
+func TestWebhookServeFailureClosesChannel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close() // Serve fails at once
+	w := NewWebhook(ln, "/telegram", testSecret)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	select {
+	case _, ok := <-w.Updates(ctx):
+		if ok {
+			t.Fatal("unexpected update")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("channel not closed after Serve failed")
+	}
+}
+
 func TestWebhookShutdownAnswers503AndClosesChannel(t *testing.T) {
 	base, _, ch, cancel := startWebhook(t, time.Minute)
 	status := make(chan int, 1)

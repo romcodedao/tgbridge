@@ -399,6 +399,9 @@ func serve() error {
 	b.Updates(ctx, src)
 	log.Printf("shutting down")
 	mgr.Shutdown()
+	if ctx.Err() == nil { // the source stopped on its own (the webhook server failed): exit non-zero so the service restarts
+		return errors.New("update source stopped")
+	}
 	return nil
 }
 
@@ -408,7 +411,8 @@ func updateSource(ctx context.Context, cfg *config.Config, tg *telegram.Client) 
 	u := cfg.Updates
 	if u.Mode != "webhook" {
 		if had, err := tg.ClearWebhook(ctx); err != nil {
-			log.Printf("warning: checking for a webhook failed: %v", err)
+			// getUpdates would only fail with 409 Conflict while a webhook is set
+			return nil, fmt.Errorf("polling: checking for a webhook to delete failed: %w", err)
 		} else if had {
 			log.Printf("deleted the bot's webhook (pending updates kept) so polling can receive updates")
 		}

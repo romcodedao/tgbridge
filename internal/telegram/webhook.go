@@ -40,15 +40,18 @@ func NewWebhook(ln net.Listener, path, secret string) *Webhook {
 }
 
 func (w *Webhook) Updates(ctx context.Context) <-chan Update {
+	ctx, cancel := context.WithCancel(ctx)
 	srv := &http.Server{Handler: w, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
 		if err := srv.Serve(w.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("webhook: %v", err)
+			cancel() // close the channel so the consumer stops instead of waiting forever
 		}
 	}()
 	go func() {
 		<-ctx.Done()
+		cancel()
 		close(w.done)
 		srv.Shutdown(context.Background()) // waits for handlers, so none sends on the closed channel
 		close(w.ch)
