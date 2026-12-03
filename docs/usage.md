@@ -76,7 +76,8 @@ Needs `orca_enabled: true`, `tgbridge hooks install` once, then a **new** Orca C
 1. Inside the Orca session, say **"notify me on Telegram"**, or tap 📲 in `/sessions`. A 📲 topic opens.
 2. Claude's output appears in that topic. What you type there goes into the terminal when Claude is idle; while it works, your message is queued.
    - Claude's own slash commands (`/compact`, `/clear`, `/model opus`, custom ones…) are typed into the terminal too, one line each. `/stop` presses Esc there. `/model` and `/effort` need a value, since Claude's picker can't be shown in Telegram. tgbridge keeps `/handoff`, `/close`, `/exit`, `/help`, `/whoami`, `/sessions`, `/status`, `/settings` and `/new`.
-   - After `/clear` or `/resume` in the terminal, the topic follows the new conversation from Claude's next hook (end of turn, notification or permission prompt). A resumed conversation's earlier messages are not posted again. A `claude -p` that the session starts itself is never forwarded.
+   - After `/clear` or `/resume` in the terminal, the topic follows the new conversation from Claude's next hook (end of turn, notification or permission prompt). Only output from after the switch is posted, so a resumed conversation's earlier messages are not posted again. A `claude -p` that the session starts itself is never forwarded.
+   - tgbridge confirms the switch from Claude Code's running-session files (`~/.claude/sessions/<pid>.json`): the terminal's interactive Claude must now hold the new session and no live process the old one. If it can't confirm the switch (the folder is missing or its format changed), the topic stops following that terminal and posts one ⚠️ notice. Send `/handoff off`, then hand the session off again from `/sessions`.
 3. Permission prompts appear as buttons. Unanswered after 10 min, the prompt goes back to the terminal.
 4. To end it, say **"stop notifying Telegram"** in the session, or send `/handoff off` in the topic.
 

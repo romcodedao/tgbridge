@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -438,7 +439,7 @@ func TestInterruptSendsEsc(t *testing.T) {
 func TestInputStripsControlChars(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne\u2028\u2029\u202a\u202e\u2066\u2069\ufeff\xff\xfe!")
+	e.m.Input(bg, th, "a\x1b[2Jb\x07\u009bc\x7f\td\ne\u2028\u2029\u202a\u202e\u2066\u2069\ufeff\xff\xfe\u200b\u200e\u200f\u061c\u00ad\u2060!")
 	if s := e.or.sentList(); len(s) != 1 || s[0] != "term_1:a[2Jbc\td\ne!" {
 		t.Fatalf("sent=%q", s)
 	}
@@ -524,7 +525,7 @@ func stopHook(e *env, id, trans string) {
 func TestHookRebindsAfterClear(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	session(t, e, 100, sid2, "interactive") // the worker's process now holds the new session
+	session(t, e, os.Getpid(), sid2, "interactive") // the worker's process now holds the new session
 	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
 	stopHook(e, sid2, trans2)
 	eventually(t, func() bool {
@@ -542,7 +543,7 @@ func TestHookRebindsAfterClear(t *testing.T) {
 func TestHookAfterResumeDoesNotReplay(t *testing.T) {
 	e := setup(t, "")
 	th := handoffOn(t, e)
-	session(t, e, 100, sid2, "interactive")
+	session(t, e, os.Getpid(), sid2, "interactive")
 	trans2 := newTranscript(t, e, "2020-01-02T03:04:05.000Z", assistantLine("old reply", "2020-01-02T03:04:06.000Z"))
 	stopHook(e, sid2, trans2)
 	eventually(t, func() bool { return strings.Contains(e.tg.all(), "turn done") })
@@ -561,9 +562,9 @@ func TestNestedSessionDoesNotTakeOver(t *testing.T) {
 		t.Run("kind="+kind, func(t *testing.T) {
 			e := setup(t, "")
 			th := handoffOn(t, e)
-			session(t, e, 100, sid, "interactive") // the worker still holds its session
+			session(t, e, os.Getpid(), sid, "interactive") // the worker still holds its session
 			if kind != "" {
-				session(t, e, 200, sid2, kind)
+				session(t, e, os.Getppid(), sid2, kind)
 			}
 			trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("child output", time.Now().UTC().Format(time.RFC3339Nano)))
 			start := time.Now()
@@ -603,5 +604,72 @@ func TestHookOtherTerminalStillNoop(t *testing.T) {
 	e.m.Handle(bg, ipc.Request{Op: "hook.Notification", SessionID: "other", TerminalHandle: "term_2", Args: json.RawMessage(`{"message":"x"}`)})
 	if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid || strings.Contains(e.tg.all(), "🔔") {
 		t.Fatalf("other terminal matched: %+v", tp)
+	}
+}
+
+func TestHookAfterResumeOfNewerSessionDoesNotReplay(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	old := time.Now().Add(-time.Hour) // the handed-off session went idle an hour ago
+	os.Chtimes(e.trans, old, old)
+	session(t, e, os.Getpid(), sid2, "interactive")
+	eventually(t, func() bool { return !e.m.goneAt(th).IsZero() })
+	halfHour := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
+	p := filepath.Join(filepath.Dir(e.trans), sid2+".jsonl") // session B, started elsewhere after it
+	os.WriteFile(p, []byte(`{"type":"user","timestamp":"`+halfHour+`","message":{"role":"user","content":"x"}}`+"\n"+assistantLine("B history", halfHour)+"\n"), 0o600)
+	appendLine(t, p, assistantLine("B now", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, p)
+	eventually(t, func() bool { return strings.Contains(e.tg.all(), "B now") && strings.Contains(e.tg.all(), "turn done") })
+	if strings.Contains(e.tg.all(), "B history") {
+		t.Fatal("resumed session's history replayed")
+	}
+}
+
+func deadPID(t *testing.T) int {
+	t.Helper()
+	c := exec.Command("true")
+	if err := c.Run(); err != nil {
+		t.Skip("no true binary")
+	}
+	return c.ProcessState.Pid()
+}
+
+func TestStaleSessionFileDoesNotBlockSwitch(t *testing.T) {
+	e := setup(t, "")
+	th := handoffOn(t, e)
+	session(t, e, deadPID(t), sid, "interactive") // left behind by a crashed process
+	session(t, e, os.Getpid(), sid2, "interactive")
+	trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano), assistantLine("after clear", time.Now().UTC().Format(time.RFC3339Nano)))
+	stopHook(e, sid2, trans2)
+	eventually(t, func() bool { tp, _ := e.st.Topic(th); return tp.ClaudeSessionID == sid2 })
+}
+
+func TestUnconfirmedSwitchNotifiesOnce(t *testing.T) {
+	for name, prep := range map[string]func(e *env){
+		"missing dir": func(*env) {},
+		"malformed": func(e *env) {
+			dir := filepath.Join(e.home, "sessions")
+			os.MkdirAll(dir, 0o700)
+			os.WriteFile(filepath.Join(dir, strconv.Itoa(os.Getpid())+".json"), []byte("not json"), 0o600)
+			b, _ := json.Marshal(map[string]any{"sessionId": sid2, "kind": "interactive"})
+			os.WriteFile(filepath.Join(dir, "x.json"), b, 0o600) // not a <pid>.json name
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t, "")
+			th := handoffOn(t, e)
+			prep(e)
+			trans2 := newTranscript(t, e, time.Now().UTC().Format(time.RFC3339Nano))
+			stopHook(e, sid2, trans2)
+			stopHook(e, sid2, trans2)
+			eventually(t, func() bool { return strings.Contains(e.tg.all(), "can't follow") })
+			time.Sleep(200 * time.Millisecond)
+			if n := strings.Count(e.tg.all(), "can't follow"); n != 1 {
+				t.Fatalf("notices=%d", n)
+			}
+			if tp, _ := e.st.Topic(th); tp.ClaudeSessionID != sid {
+				t.Fatalf("switched without confirmation: %+v", tp)
+			}
+		})
 	}
 }

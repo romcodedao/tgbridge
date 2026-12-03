@@ -2,7 +2,7 @@
 package handoff
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -56,6 +58,8 @@ type live struct {
 	cancel  context.CancelFunc
 	queue   []string
 	pending bool
+	gone    time.Time // when the tail first saw the topic's session no longer running
+	warned  string    // the session cantFollow last posted about
 }
 
 type Manager struct {
@@ -179,24 +183,39 @@ type sessionFile struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
-// interactiveSessions reads the running interactive Claude sessions (~/.claude/sessions/<pid>.json).
-func (m *Manager) interactiveSessions() []sessionFile {
+// liveSessions reads the interactive Claude sessions whose process is alive
+// (~/.claude/sessions/<pid>.json). A file left behind by a crashed process is skipped.
+func (m *Manager) liveSessions() []sessionFile {
 	files, _ := filepath.Glob(filepath.Join(m.d.ClaudeHome, "sessions", "*.json"))
 	var out []sessionFile
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(f), ".json"))
+		if err != nil || pid <= 0 || !alive(pid) {
+			continue
+		}
+		fh, err := os.Open(f)
+		if err != nil {
+			continue
+		}
 		var s sessionFile
-		if err == nil && json.Unmarshal(b, &s) == nil && s.Kind == "interactive" {
+		err = json.NewDecoder(io.LimitReader(fh, 64<<10)).Decode(&s)
+		fh.Close()
+		if err == nil && s.Kind == "interactive" && s.SessionID != "" {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
+func alive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 // claudeSessionFor picks the most recently updated interactive Claude session in cwd.
 func (m *Manager) claudeSessionFor(cwd string) string {
 	best, bestAt := "", int64(-1)
-	for _, s := range m.interactiveSessions() {
+	for _, s := range m.liveSessions() {
 		if s.Cwd == cwd && s.UpdatedAt > bestAt {
 			best, bestAt = s.SessionID, s.UpdatedAt
 		}
@@ -204,52 +223,97 @@ func (m *Manager) claudeSessionFor(cwd string) string {
 	return best
 }
 
-// switched reports whether the handed-off Claude moved from session old to new (/clear, /resume):
-// an interactive session holds new and none holds old any more. A nested `claude -p` started by the
-// worker inherits its terminal handle, but it is not interactive and the worker still holds old.
-func (m *Manager) switched(old, new string) bool {
+type switchState int
+
+const (
+	switchUnknown switchState = iota // can't tell: sessions dir missing, format changed, or new id not held
+	switchNo                         // the old session is still running: a nested or unrelated session
+	switchYes                        // the handed-off Claude moved to the new session (/clear, /resume)
+)
+
+// switched reports whether the handed-off Claude moved from session old to new: a live interactive
+// session holds new and none holds old any more. A nested `claude -p` started by the worker inherits
+// its terminal handle, but it is not interactive and the worker still holds old.
+func (m *Manager) switched(old, new string) switchState {
 	held := false
-	for _, s := range m.interactiveSessions() {
+	for _, s := range m.liveSessions() {
 		if s.SessionID == old {
-			return false
+			return switchNo
 		}
 		held = held || s.SessionID == new
 	}
-	return held
+	if held {
+		return switchYes
+	}
+	return switchUnknown
 }
 
-// startOffset is where to tail a transcript after a switch: 0 for a fresh file begun after the old
-// transcript's last write (/clear), else its current end, so a resumed conversation is never replayed.
-func startOffset(oldPath, newPath string) int64 {
-	fi, err := os.Stat(newPath)
+// startOffset is the first line of a transcript timestamped at or after since, else its end:
+// output from before the switch (a resumed conversation's history) is never posted.
+func startOffset(path string, since time.Time) int64 {
+	f, err := os.Open(path)
 	if err != nil {
 		return 0 // not written yet: all of it will be new
 	}
-	if old, err := os.Stat(oldPath); err == nil {
-		if ts, ok := firstTimestamp(newPath); ok && ts.After(old.ModTime().Add(-5*time.Second)) {
-			return 0
-		}
-	}
-	return fi.Size()
-}
-
-// firstTimestamp is the earliest "timestamp" among a transcript's first lines.
-func firstTimestamp(path string) (time.Time, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return time.Time{}, false
-	}
 	defer f.Close()
-	data, _ := io.ReadAll(io.LimitReader(f, 64<<10))
-	for _, line := range bytes.Split(data, []byte("\n")) {
+	r := bufio.NewReader(f)
+	var off int64
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil { // no complete line after since
+			return off
+		}
 		var e struct {
 			Timestamp time.Time `json:"timestamp"`
 		}
-		if json.Unmarshal(line, &e) == nil && !e.Timestamp.IsZero() {
-			return e.Timestamp, true
+		if json.Unmarshal(line, &e) == nil && !e.Timestamp.IsZero() && !e.Timestamp.Before(since) {
+			return off
+		}
+		off += int64(len(line))
+	}
+}
+
+// watchSession notes when the topic's session stopped running, so a switch found by a later hook
+// starts the new transcript from that moment.
+func (m *Manager) watchSession(thread int) {
+	tp, ok := m.d.Store.Topic(thread)
+	if !ok || tp.Closed {
+		return
+	}
+	held := slices.ContainsFunc(m.liveSessions(), func(s sessionFile) bool { return s.SessionID == tp.ClaudeSessionID })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.on[thread]; l != nil {
+		switch {
+		case held:
+			l.gone = time.Time{}
+		case l.gone.IsZero():
+			l.gone = time.Now()
 		}
 	}
-	return time.Time{}, false
+}
+
+func (m *Manager) goneAt(thread int) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l := m.on[thread]; l != nil {
+		return l.gone
+	}
+	return time.Time{}
+}
+
+// cantFollow tells the topic once per session that its terminal moved to a session tgbridge can't confirm.
+func (m *Manager) cantFollow(ctx context.Context, thread int, sessionID string) {
+	m.mu.Lock()
+	l := m.on[thread]
+	if l == nil || l.warned == sessionID {
+		m.mu.Unlock()
+		return
+	}
+	l.warned = sessionID
+	m.mu.Unlock()
+	log.Printf("handoff topic %d: the terminal runs a Claude session that can't be confirmed as the handed-off one; not following it", thread)
+	m.post(ctx, thread, telegram.Paragraph("⚠️ The Orca terminal moved to another Claude session, and tgbridge can't follow it here: it could not confirm the switch from Claude's session files. Send /handoff off, then hand the session off again from /sessions."))
 }
 
 // Off ends the handoff of thread; closeTerminal also closes the Orca terminal.
@@ -345,15 +409,11 @@ func (m *Manager) Interrupt(ctx context.Context, thread int) string {
 func isSlash(s string) bool { return strings.HasPrefix(strings.TrimLeftFunc(s, unicode.IsSpace), "/") }
 
 // clean drops control and invisible characters (except newline and tab) so Telegram text can't drive
-// the terminal or hide what it says: C0, DEL, C1, line/paragraph separators, bidi controls, BOM and
-// invalid UTF-8.
+// the terminal or hide what it says: Cc (C0, DEL, C1), Cf (zero-width, bidi, BOM…), line and
+// paragraph separators, and invalid UTF-8.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n' || r == '\t':
-			return r
-		case r < 0x20 || (r >= 0x7f && r <= 0x9f), r == 0x2028 || r == 0x2029, r >= 0x202a && r <= 0x202e,
-			r >= 0x2066 && r <= 0x2069, r == 0xfeff, r == utf8.RuneError:
+		if r != '\n' && r != '\t' && (unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) || r == utf8.RuneError) {
 			return -1
 		}
 		return r
@@ -415,7 +475,7 @@ func (m *Manager) flushQueue(ctx context.Context, thread int) {
 // topicFor finds the open handoff for r: by Claude session id, else by Orca terminal, because /clear
 // in the terminal starts a new session. Only hooks rebind the topic to the new session: they carry
 // Claude's own session id, while an MCP server's may be stale.
-func (m *Manager) topicFor(r ipc.Request, transcript string) (store.Topic, bool) {
+func (m *Manager) topicFor(ctx context.Context, r ipc.Request, transcript string) (store.Topic, bool) {
 	if tp, ok := m.d.Store.TopicBySession(r.SessionID); ok && tp.Kind == store.KindHandoff {
 		return tp, true
 	}
@@ -429,15 +489,23 @@ func (m *Manager) topicFor(r ipc.Request, transcript string) (store.Topic, bool)
 		if !strings.HasPrefix(r.Op, "hook.") || r.SessionID == "" {
 			return tp, true
 		}
-		if !m.switched(tp.ClaudeSessionID, r.SessionID) {
+		switch m.switched(tp.ClaudeSessionID, r.SessionID) {
+		case switchNo:
 			return store.Topic{}, false // a nested or unrelated session sharing the terminal
+		case switchUnknown:
+			m.cantFollow(context.WithoutCancel(ctx), tp.ThreadID, r.SessionID)
+			return store.Topic{}, false
 		}
 		if transcript == "" {
 			transcript = m.findTranscript(r.SessionID)
 		}
+		since := m.goneAt(tp.ThreadID)
+		if since.IsZero() {
+			since = time.Now()
+		}
 		l := m.threadLock(tp.ThreadID) // drain must not write the old file's offset after the switch
 		l.Lock()
-		off := startOffset(tp.TranscriptPath, transcript)
+		off := startOffset(transcript, since.Add(-2*time.Second)) // slack: the tail polls about once a second
 		tp, ok := m.d.Store.UpdateTopic(tp.ThreadID, func(t *store.Topic) {
 			t.ClaudeSessionID, t.TranscriptPath, t.Offset = r.SessionID, transcript, off
 		})
@@ -456,14 +524,14 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		}
 		json.Unmarshal(r.Args, &a)
 		if a.State == "off" {
-			tp, ok := m.topicFor(r, "")
+			tp, ok := m.topicFor(ctx, r, "")
 			if !ok {
 				return ipc.Response{Text: "This session was not handed off."}
 			}
 			m.Off(ctx, tp.ThreadID, false)
 			return ipc.Response{Text: "Stopped sending this session to Telegram."}
 		}
-		tp, ok := m.topicFor(r, "") // the same terminal after /clear keeps its topic
+		tp, ok := m.topicFor(ctx, r, "") // the same terminal after /clear keeps its topic
 		thread := tp.ThreadID
 		if !ok {
 			var err error
@@ -473,7 +541,7 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		}
 		return ipc.Response{Text: fmt.Sprintf("Handed off to Telegram (topic %s). Keep working; output and permission prompts go to the owner's phone.", m.link(thread))}
 	case "status":
-		if tp, ok := m.topicFor(r, ""); ok {
+		if tp, ok := m.topicFor(ctx, r, ""); ok {
 			return ipc.Response{Text: "Handed off to Telegram: " + m.link(tp.ThreadID)}
 		}
 		return ipc.Response{Text: "Not handed off."}
@@ -485,7 +553,7 @@ func (m *Manager) Handle(ctx context.Context, r ipc.Request) ipc.Response {
 		TranscriptPath string          `json:"transcript_path"`
 	}
 	json.Unmarshal(r.Args, &p)
-	tp, ok := m.topicFor(r, p.TranscriptPath)
+	tp, ok := m.topicFor(ctx, r, p.TranscriptPath)
 	if !ok {
 		return ipc.Response{} // not handed off: hooks are no-ops
 	}
