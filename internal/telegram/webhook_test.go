@@ -170,3 +170,39 @@ func TestWebhookShutdownAnswers503AndClosesChannel(t *testing.T) {
 		t.Fatal("channel not closed after shutdown")
 	}
 }
+
+func TestSetWebhookKeepsQueueAndSendsSecret(t *testing.T) {
+	c, r := fake(t, func(string, map[string]any, int) (int, string) { return 200, `{"ok":true,"result":true}` })
+	if err := c.SetWebhook(context.Background(), "https://example.com/telegram", testSecret); err != nil {
+		t.Fatal(err)
+	}
+	b := r.calls[0].Body
+	if r.calls[0].Method != "setWebhook" || b["url"] != "https://example.com/telegram" || b["secret_token"] != testSecret ||
+		b["drop_pending_updates"] != false || b["max_connections"] != float64(1) || len(b["allowed_updates"].([]any)) != len(allowedUpdates) {
+		t.Fatalf("got %+v", r.calls[0])
+	}
+}
+
+func TestClearWebhook(t *testing.T) {
+	for _, url := range []string{"", "https://example.com/telegram"} {
+		c, r := fake(t, func(m string, _ map[string]any, _ int) (int, string) {
+			if m == "getWebhookInfo" {
+				return 200, `{"ok":true,"result":{"url":"` + url + `","pending_update_count":3}}`
+			}
+			return 200, `{"ok":true,"result":true}`
+		})
+		had, err := c.ClearWebhook(context.Background())
+		if err != nil || had != (url != "") {
+			t.Fatalf("%q: had=%v err=%v", url, had, err)
+		}
+		if url == "" {
+			if len(r.calls) != 1 {
+				t.Fatalf("no webhook set: want only getWebhookInfo, got %+v", r.calls)
+			}
+			continue
+		}
+		if len(r.calls) != 2 || r.calls[1].Method != "deleteWebhook" || r.calls[1].Body["drop_pending_updates"] != false {
+			t.Fatalf("got %+v", r.calls)
+		}
+	}
+}

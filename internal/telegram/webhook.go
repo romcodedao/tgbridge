@@ -125,3 +125,22 @@ func (w *Webhook) deliver(ctx context.Context, u Update) int {
 	w.mu.Unlock()
 	return http.StatusServiceUnavailable
 }
+
+// SetWebhook points Telegram at url. Pending updates are kept (drop_pending_updates=false), and
+// max_connections=1 makes Telegram send one update at a time, in order, like getUpdates.
+func (c *Client) SetWebhook(ctx context.Context, url, secret string) error {
+	return c.Call(ctx, "setWebhook", map[string]any{"url": url, "secret_token": secret, "allowed_updates": allowedUpdates,
+		"max_connections": 1, "drop_pending_updates": false}, nil)
+}
+
+// ClearWebhook deletes a set webhook, keeping its pending updates for getUpdates, and reports whether
+// one was set. getUpdates fails while a webhook is set.
+func (c *Client) ClearWebhook(ctx context.Context) (bool, error) {
+	var info struct {
+		URL string `json:"url"`
+	}
+	if err := c.Call(ctx, "getWebhookInfo", map[string]any{}, &info); err != nil || info.URL == "" {
+		return false, err
+	}
+	return true, c.Call(ctx, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
+}
