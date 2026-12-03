@@ -143,3 +143,63 @@ func TestExampleConfigNeedsOwnerAndPointsToInit(t *testing.T) {
 		t.Fatalf("Load must point to tgbridge init, got %v", err)
 	}
 }
+
+func TestUpdatesDefaultToPolling(t *testing.T) {
+	c, err := Load(write(t, "owner_id: 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Updates.Mode != "polling" || c.Updates.Listen != "127.0.0.1:8443" || c.Updates.Path != "/telegram" || c.Updates.URL != "" ||
+		c.Updates.SecretFile != filepath.Join(home(), ".config", "tgbridge", "webhook_secret") {
+		t.Fatalf("defaults: %+v", c.Updates)
+	}
+}
+
+func TestUpdatesValidation(t *testing.T) {
+	for _, y := range []string{
+		"updates:\n  mode: webhooks\n",
+		"updates:\n  mode: webhook\n  path: telegram\n",
+		"updates:\n  mode: webhook\n  url: http://example.com/telegram\n",
+		"updates:\n  mode: webhook\n  listen: \"\"\n",
+	} {
+		if _, err := Load(write(t, "owner_id: 1\n"+y)); err == nil || !strings.Contains(err.Error(), "updates.") {
+			t.Fatalf("%q: want updates error, got %v", y, err)
+		}
+	}
+	c, err := Load(write(t, "owner_id: 1\nupdates:\n  mode: webhook\n  url: https://example.com/telegram\n  secret_file: ~/s\n"))
+	if err != nil || c.Updates.Mode != "webhook" || c.Updates.SecretFile != filepath.Join(home(), "s") {
+		t.Fatalf("valid webhook config: %+v %v", c.Updates, err)
+	}
+}
+
+func TestWebhookSecret(t *testing.T) {
+	good := strings.Repeat("ab", 16) // 32 chars
+	p := filepath.Join(t.TempDir(), "secret")
+	c := &Config{Updates: Updates{SecretFile: p}}
+	t.Setenv("TGBRIDGE_WEBHOOK_SECRET", "")
+	if _, err := c.WebhookSecret(); err == nil {
+		t.Fatal("want error for a missing secret file")
+	}
+	os.WriteFile(p, []byte(good+"\n"), 0o644)
+	if _, err := c.WebhookSecret(); err == nil {
+		t.Fatal("want error for a 0644 secret file")
+	}
+	os.Chmod(p, 0o600)
+	if s, err := c.WebhookSecret(); err != nil || s != good {
+		t.Fatalf("got %q %v", s, err)
+	}
+	for _, bad := range []string{good[:31], good[:31] + "!", strings.Repeat("a", 257)} {
+		t.Setenv("TGBRIDGE_WEBHOOK_SECRET", bad)
+		_, err := c.WebhookSecret()
+		if err == nil {
+			t.Fatalf("%q: want error for a weak secret", bad)
+		}
+		if strings.Contains(err.Error(), bad) {
+			t.Fatalf("error leaks the secret: %v", err)
+		}
+	}
+	t.Setenv("TGBRIDGE_WEBHOOK_SECRET", "x_-"+good)
+	if s, err := c.WebhookSecret(); err != nil || s != "x_-"+good {
+		t.Fatalf("env: %q %v", s, err)
+	}
+}

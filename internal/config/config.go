@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,6 +32,15 @@ type Uploads struct {
 	MaxTotalMB int64         `yaml:"max_total_mb"`
 }
 
+// Updates picks how Telegram updates arrive. Only mode is read in polling mode.
+type Updates struct {
+	Mode       string `yaml:"mode"`        // polling | webhook
+	Listen     string `yaml:"listen"`      // webhook: local address of the plain-HTTP server
+	Path       string `yaml:"path"`        // webhook: the only path that accepts updates
+	URL        string `yaml:"url"`         // webhook: public HTTPS URL for setWebhook; empty = registered by someone else
+	SecretFile string `yaml:"secret_file"` // webhook: secret token file (mode 600), or TGBRIDGE_WEBHOOK_SECRET
+}
+
 type Config struct {
 	TokenFile                string        `yaml:"token_file"`
 	OwnerID                  int64         `yaml:"owner_id"`
@@ -47,6 +57,7 @@ type Config struct {
 	StateDir                 string        `yaml:"state_dir"`
 	SocketPath               string        `yaml:"socket_path"`
 	Uploads                  Uploads       `yaml:"uploads"`
+	Updates                  Updates       `yaml:"updates"`
 }
 
 // PermissionModes maps tgbridge's mode names to claude --permission-mode values ("" = Claude's default:
@@ -80,6 +91,7 @@ func Defaults() *Config {
 		StateDir:                 filepath.Join(home(), ".local", "state", "tgbridge"),
 		SocketPath:               DefaultSocket(),
 		Uploads:                  Uploads{Dir: filepath.Join(home(), ".cache", "tgbridge", "uploads"), MaxAge: 168 * time.Hour, MaxTotalMB: 500},
+		Updates:                  Updates{Mode: "polling", Listen: "127.0.0.1:8443", Path: "/telegram", SecretFile: filepath.Join(home(), ".config", "tgbridge", "webhook_secret")},
 	}
 }
 
@@ -105,7 +117,7 @@ func Read(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	for _, p := range []*string{&c.TokenFile, &c.DefaultCwd, &c.StateDir, &c.SocketPath, &c.OrcaCLI, &c.ClaudeBin, &c.Uploads.Dir} {
+	for _, p := range []*string{&c.TokenFile, &c.DefaultCwd, &c.StateDir, &c.SocketPath, &c.OrcaCLI, &c.ClaudeBin, &c.Uploads.Dir, &c.Updates.SecretFile} {
 		*p = expand(*p)
 	}
 	if _, ok := PermissionModes[c.Engine.PermissionMode]; !ok {
@@ -113,6 +125,9 @@ func Read(path string) (*Config, error) {
 	}
 	if c.Uploads.MaxAge <= 0 || c.Uploads.MaxTotalMB <= 0 {
 		return nil, fmt.Errorf("config: uploads.max_age and uploads.max_total_mb must be positive (got %v, %d)", c.Uploads.MaxAge, c.Uploads.MaxTotalMB)
+	}
+	if err := c.Updates.check(); err != nil {
+		return nil, err
 	}
 	if c.OrcaCLI == "" {
 		c.OrcaCLI = os.Getenv("ORCA_CLI_COMMAND")
@@ -140,6 +155,49 @@ func (c *Config) Token() (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+func (u Updates) check() error {
+	switch {
+	case u.Mode == "polling":
+		return nil
+	case u.Mode != "webhook":
+		return fmt.Errorf("config: updates.mode must be polling or webhook (got %q)", u.Mode)
+	case u.Listen == "":
+		return errors.New("config: updates.listen is required in webhook mode")
+	case !strings.HasPrefix(u.Path, "/"):
+		return fmt.Errorf("config: updates.path must start with / (got %q)", u.Path)
+	case u.URL != "" && !strings.HasPrefix(u.URL, "https://"):
+		return errors.New("config: updates.url must start with https:// (Telegram sends webhooks only over HTTPS)")
+	}
+	return nil
+}
+
+// secretRe is Telegram's secret_token charset; 32+ chars so it can't be guessed.
+var secretRe = regexp.MustCompile(`^[A-Za-z0-9_-]{32,256}$`)
+
+// WebhookSecret returns the webhook secret token from TGBRIDGE_WEBHOOK_SECRET or updates.secret_file
+// (mode 600 or stricter). It refuses a weak one. Errors never include the secret.
+func (c *Config) WebhookSecret() (string, error) {
+	s := strings.TrimSpace(os.Getenv("TGBRIDGE_WEBHOOK_SECRET"))
+	if s == "" {
+		st, err := os.Stat(c.Updates.SecretFile)
+		if err != nil {
+			return "", fmt.Errorf("webhook secret file: %w", err)
+		}
+		if st.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("webhook secret file %s must not be readable by group/others (chmod 600)", c.Updates.SecretFile)
+		}
+		b, err := os.ReadFile(c.Updates.SecretFile)
+		if err != nil {
+			return "", err
+		}
+		s = strings.TrimSpace(string(b))
+	}
+	if !secretRe.MatchString(s) {
+		return "", errors.New("webhook secret must be 32-256 characters of A-Z, a-z, 0-9, _ and - (generate one with: openssl rand -hex 32)")
+	}
+	return s, nil
 }
 
 func expand(p string) string {
